@@ -134,7 +134,8 @@ func (g *gateWalk) readAll(r io.Reader) ([]byte, bool) {
 // decodes the record — so every string that does not appear verbatim in its
 // line is scanned as decoded. A member that is one JSON document is taken
 // whole (reported at line 1); otherwise each line that is a JSON value is
-// taken alone, which is every record of a transcript. seen are the findings
+// taken alone, which is every record of a transcript; a line that only
+// begins as JSON gives up the string literals it holds. seen are the findings
 // the scan of the bytes already made: a rule found there on the same line
 // (anywhere, for a whole document) is not reported a second time.
 func (g *gateWalk) decoded(data []byte, seen []secretscan.Finding) {
@@ -176,8 +177,9 @@ func (g *gateWalk) decoded(data []byte, seen []secretscan.Finding) {
 		if !bytes.Contains(line, []byte(`\`)) {
 			continue
 		}
-		var v any
-		if json.Unmarshal(line, &v) == nil {
+		// A line that only begins as JSON (cut at a bound, or malformed
+		// after a point) is still read for every string it holds.
+		if v, ok := secretscan.JSONText(string(line)); ok {
 			scan(i+1, line, v)
 		}
 	}

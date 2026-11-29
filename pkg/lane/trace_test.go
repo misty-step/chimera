@@ -1,10 +1,12 @@
 package lane
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -428,8 +430,29 @@ func TestM3_2_PhaseBoundariesHoldOnALargeTrace(t *testing.T) {
 		s = sprintf("%16380s", ""); gsub(/ /, "x", s)
 		for (i = 0; i < 2000; i++) printf "{\"kind\":\"note\",\"text\":\"%04d %s\"}\n", i, s > ENVIRON["CHIMERA_TRACE_FILE"]
 	}`}}
+	// At the last boundary, what the Capsule directory already holds: the
+	// order of the work against the clock, not how long a pause took.
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	var atEnd map[string][]byte
 	var clock []time.Time
-	now := func() time.Time { t := time.Now(); clock = append(clock, t); return t }
+	now := func() time.Time {
+		at := time.Now()
+		if clock = append(clock, at); len(clock) == 5 {
+			atEnd = map[string][]byte{}
+			dirs, _ := filepath.Glob(filepath.Join(tmp, "chimera-capsule-*"))
+			for _, d := range dirs {
+				filepath.WalkDir(d, func(path string, e fs.DirEntry, err error) error {
+					if err == nil && !e.IsDir() {
+						rel, _ := filepath.Rel(d, path)
+						atEnd[filepath.ToSlash(rel)], _ = os.ReadFile(path)
+					}
+					return nil
+				})
+			}
+		}
+		return at
+	}
 	p := &probe{Runner: Local{}, harness: "awk", fetchDelay: 200 * time.Millisecond}
 	c := cell(dir, base, "large", harness)
 	res, err := Execute(context.Background(), p, Spec{Intent: c.Fixture.Intent, Repo: c.Fixture.Repo, RepoDir: dir, BaseSHA: base,
@@ -456,9 +479,29 @@ func TestM3_2_PhaseBoundariesHoldOnALargeTrace(t *testing.T) {
 	}
 	// collect: what is left after the clock stops is the timing alone — not
 	// the serialization, compression, and hashing of a 32 MiB transcript.
+	// When the clock stops, every member but metrics.json is already written,
+	// the transcript holds every record but the timing ones, and there is no
+	// manifest yet; teardown follows the clock.
 	t.Logf("untimed tail %v, collect_ms %d, execute_ms %d", p.tornDown.Sub(ended), tm.CollectMS, tm.ExecuteMS)
-	if tail := p.tornDown.Sub(ended); tail > 15*time.Millisecond {
-		t.Fatalf("%v of work after the clock stopped (collect_ms %d)", tail, tm.CollectMS)
+	for _, name := range []string{capsule.MemberTranscript, capsule.MemberDiff, capsule.MemberVerdicts, "proof/harness.log", "proof/verifier.log"} {
+		if _, ok := atEnd[name]; !ok {
+			t.Fatalf("%s was written after the clock stopped (had %d members)", name, len(atEnd))
+		}
+	}
+	for _, name := range []string{capsule.MemberMetrics, capsule.ManifestName} {
+		if _, ok := atEnd[name]; ok {
+			t.Fatalf("%s was written before the clock stopped", name)
+		}
+	}
+	early, err := capsule.Unzstd(atEnd[capsule.MemberTranscript])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := bytes.Count(early, []byte("\n")); n < 2000 || bytes.Contains(early, []byte(`"event":"phase"`)) {
+		t.Fatalf("the transcript held %d records when the clock stopped", n)
+	}
+	if p.tornDown.Before(ended) {
+		t.Fatalf("teardown at %v began before the clock stopped at %v", p.tornDown, ended)
 	}
 	// The sealed Capsule is whole: every member hashes to its manifest entry,
 	// and the transcript (two zstd frames) holds every record, phases last.

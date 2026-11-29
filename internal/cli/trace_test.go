@@ -3,8 +3,10 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -562,5 +564,170 @@ axes:
 	}
 	if s := string(page); strings.Contains(s, "ghp_") || strings.Contains(s, "TOKEN=") || !strings.Contains(s, "secret gate") || !strings.Contains(s, "the greeting is misspelled") {
 		t.Fatal("the report renders the refused lane's trace, or lost the clean one")
+	}
+}
+
+// oversizedAgent reports a tool call whose structured output is far past the
+// 16 KiB field bound: $2 bytes of padding, then the JSON-escaped denylist
+// canary read from $1, then 17,000 more bytes in the same string. The lane
+// keeps the first 16 KiB of the compact JSON and marks the cut, so what the
+// transcript holds is a JSON prefix, not JSON.
+const oversizedAgent = `#!/bin/sh
+pad=$(head -c "$2" /dev/zero | tr '\0' x)
+tail=$(head -c 17000 /dev/zero | tr '\0' y)
+printf '{"kind":"tool","name":"vault","input":{"path":"kv/app"},"output":{"pad":"%s","env":{"SECRET":"%s %s"},"ok":true},"exit":0}\n' "$pad" "$(cat "$1")" "$tail" >> "$CHIMERA_TRACE_FILE"
+echo read
+`
+
+// Structured tool output cut at the field bound is screened in what was kept:
+// a canary behind backslash escapes at the start of the retained prefix, deep
+// inside it, or in a string the cut runs through is refused at push with
+// nothing stored; and a Capsule that holds such a cut record past an older
+// gate gives it up neither to the index after a rebuild, nor to search, nor
+// to 'trail show', nor to 'ledger dump'.
+func TestM3_3_OversizedStructuredToolOutputIsScreenedInTheRetainedPrefix(t *testing.T) {
+	core := genTerm(t)
+	term := `pa55\` + core + `\word` // a denylist canary holding backslashes
+	escaped := strings.ReplaceAll(term, `\`, `\\`)
+	// The padding that puts the canary's last byte just inside the 16 KiB
+	// kept: the string holding it runs on across the cut.
+	straddle := 16<<10 - len(`{"pad":"","env":{"SECRET":"`) - len(escaped) - 8
+	repo := fixtureRepo(t, map[string]string{
+		"greet.sh": "#!/bin/sh\necho helo\n", "verify/check.sh": greetVerifier, "agent.sh": tracingAgent,
+		"big.sh": oversizedAgent, "PRODUCT.md": "# product\ngreeting must say hello\n", "DESIGN.md": "# design\n",
+	})
+	state := t.TempDir()
+	deny := filepath.Join(state, "denylist.txt")
+	secret := filepath.Join(state, "secret.json-escaped")
+	writeFiles(t, state, map[string]string{"denylist.txt": term + "\n", "secret.json-escaped": escaped})
+	cfg := writeConfig(t, `store:
+  endpoint: file://`+filepath.Join(state, "store")+`
+ledger:
+  path: `+filepath.Join(state, "ledger.db")+`
+harnesses:
+  fast-agent: { command: ["sh", "agent.sh"], timeout: 30s }
+  first: { command: ["sh", "big.sh", "`+secret+`", "0"], timeout: 30s }
+  deep: { command: ["sh", "big.sh", "`+secret+`", "8000"], timeout: 30s }
+  straddle: { command: ["sh", "big.sh", "`+secret+`", "`+strconv.Itoa(straddle)+`"], timeout: 30s }
+verifiers:
+  default: { command: ["sh", "verify/check.sh"], timeout: 30s }
+lanes:
+  fast: { model: example-model, harness: fast-agent }
+  first: { model: example-model, harness: first }
+  deep: { model: example-model, harness: deep }
+  straddle: { model: example-model, harness: straddle }
+`)
+	env := map[string]string{"CHIMERA_TENANT_DENYLIST_FILE": deny}
+	c := func(args ...string) result { return run(t, repo, env, append(args, "--config", cfg)...) }
+	leaks := func(r result) {
+		t.Helper()
+		assertNoTerm(t, r, core)
+	}
+	store := objstore.NewDir(filepath.Join(state, "store"))
+	stored := func() int {
+		t.Helper()
+		addrs, err := capsule.List(context.Background(), store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(addrs)
+	}
+
+	// At push: every placement of the canary in the kept prefix is refused
+	// before the first request.
+	for _, name := range []string{"first", "deep", "straddle"} {
+		r := c("run", "--intent", "folio", "--lane", name, "--json")
+		if r.code != ExitError || !strings.Contains(r.stderr, "secret gate") || !strings.Contains(r.stderr, "denylist-term") || !strings.Contains(r.stderr, "nothing uploaded") {
+			t.Fatalf("%s: %+v", name, r)
+		}
+		leaks(r)
+		if n := stored(); n != 0 {
+			t.Fatalf("%s: %d objects stored despite the gate", name, n)
+		}
+	}
+
+	// A Capsule written past an older gate, holding the record exactly as a
+	// lane writes oversized structured output: the compact JSON cut at 16 KiB
+	// and marked, in the output field.
+	good := decodeJSON[runResult](t, c("run", "--intent", "folio", "--lane", "fast", "--json"))
+	l, err := capsule.Get(context.Background(), store, capsule.Address(good.Capsule))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := l.WriteDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	transcript, _ := capsule.Unzstd(l.Members[capsule.MemberTranscript])
+	full := `{"env":{"SECRET":"` + escaped + `"},"pad":"` + strings.Repeat("y", 17000) + `"}`
+	cut := full[:16<<10]
+	output := fmt.Sprintf("%s…[%d more bytes]", cut, len(full)-len(cut))
+	if json.Valid([]byte(output)) {
+		t.Fatal("the cut record is valid JSON; it must be a prefix")
+	}
+	leaked, _ := json.Marshal(lane.Event{Seq: 97, Checkpoint: l.Manifest.Checkpoint, Event: "tool", Step: "harness", Name: "vault", Input: `{"path":"kv/app"}`, Output: output})
+	if strings.Contains(string(leaked), term) {
+		t.Fatalf("the record does not hide the canary behind two encodings")
+	}
+	writeFiles(t, dir, map[string]string{capsule.MemberTranscript: string(capsule.Zstd(append(transcript, append(leaked, '\n')...)))})
+	addr, err := capsule.Pack(dir, capsule.Meta{Intent: l.Manifest.Intent, Checkpoint: l.Manifest.Checkpoint, Repo: l.Manifest.Repo, Lane: l.Manifest.Lane, Tags: []string{"ungated"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed, err := capsule.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := stored()
+	if r := c("capsule", "push", dir); r.code != ExitError || !strings.Contains(r.stderr, "secret gate: 1 findings (rule denylist-term)") {
+		t.Fatalf("%+v", r)
+	}
+	if n := stored(); n != before {
+		t.Fatalf("push stored %d objects despite the gate", n-before)
+	}
+	for name, data := range packed.Members {
+		store.Put(context.Background(), addr.Key(name), data)
+	}
+	store.Put(context.Background(), addr.Key(capsule.ManifestName), packed.Raw)
+
+	// On historical rebuild: scrubbed from the index, search, and show.
+	if r := c("ledger", "rebuild"); r.code != ExitOK {
+		t.Fatalf("%+v", r)
+	}
+	for _, q := range []string{"vault", "SECRET", "pa55", "kv", "yyyy"} {
+		s := c("trail", "search", "--query", q, "--json")
+		if res := decodeJSON[searchResult](t, s); res.Total != 0 {
+			t.Fatalf("%q found: %+v", q, s)
+		}
+		leaks(s)
+	}
+	s := c("trail", "search", "--query", "screened", "--json")
+	res := decodeJSON[searchResult](t, s)
+	if res.Total != 1 || res.Runs[0].Capsule != string(addr) || res.Runs[0].Screened != 1 || res.Runs[0].Hits[0].Snippet != "[screened: denylist-term]" {
+		t.Fatalf("%+v", s)
+	}
+	leaks(s)
+	sj := c("trail", "show", string(addr), "--kind", "tool", "--json")
+	show := decodeJSON[showResult](t, sj)
+	if show.Screened != 1 {
+		t.Fatalf("screened=%d", show.Screened)
+	}
+	for _, ev := range show.Records {
+		if ev.Seq == 97 && (ev.Output != "" || ev.Name != "") {
+			t.Fatalf("the cut record is shown: %+v", ev)
+		}
+	}
+	leaks(sj)
+	sh := c("trail", "show", string(addr))
+	if sh.code != ExitOK || !strings.Contains(sh.stdout, "[screened: denylist-term]") {
+		t.Fatalf("%+v", sh)
+	}
+	leaks(sh)
+	for _, args := range [][]string{{"ledger", "dump"}, {"ledger", "query", "vault", "--json"}} {
+		r := c(args...)
+		if r.code != ExitOK {
+			t.Fatalf("%v: %+v", args, r)
+		}
+		leaks(r)
 	}
 }

@@ -3,6 +3,8 @@ package secretscan
 import (
 	"encoding/json"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // maxJSONDepth bounds how many times a string holding JSON text is opened
@@ -43,17 +45,111 @@ func walkJSON(v any, visit func(string), depth int) {
 }
 
 // jsonText decodes s when it is JSON text that can hide something behind an
-// escape: an object, an array, or a quoted string.
+// escape: an object, an array, or a quoted string. Text that begins as JSON
+// but does not parse — a structured field the lane cut at its bound and
+// marked "…[N more bytes]", or any other prefix of JSON — still gives up
+// every string literal it holds, decoded as far as it goes: a cut never hides
+// what was kept behind an escape.
 func jsonText(s string) (any, bool) {
 	t := strings.TrimSpace(s)
 	if t == "" || !strings.ContainsAny(t[:1], `{["`) || (t[0] == '"' && !strings.Contains(t, `\`)) {
 		return nil, false
 	}
 	var v any
-	if json.Unmarshal([]byte(t), &v) != nil {
-		return nil, false
+	if json.Unmarshal([]byte(t), &v) == nil {
+		return v, true
 	}
-	return v, true
+	if !strings.Contains(t, `\`) {
+		return nil, false // no escape: every string in it reads as its bytes
+	}
+	return jsonStrings(t), true
+}
+
+// JSONText is what a scan of JSON text reads as decoded: the value when the
+// text is JSON, and when it only begins as JSON (cut, or malformed after a
+// point) every string literal in it, as decoded, up to where the text ends.
+func JSONText(s string) (any, bool) { return jsonText(s) }
+
+// jsonStrings decodes every string literal in t, which need not be valid or
+// complete JSON: a literal the text ends inside is decoded up to the end, and
+// an escape it cuts short or does not know is kept as written.
+func jsonStrings(t string) []any {
+	var out []any
+	for i := 0; i < len(t); i++ {
+		if t[i] != '"' {
+			continue
+		}
+		var b strings.Builder
+		j := i + 1
+		for ; j < len(t) && t[j] != '"'; j++ {
+			if t[j] != '\\' {
+				b.WriteByte(t[j])
+				continue
+			}
+			if j+1 >= len(t) {
+				b.WriteByte('\\')
+				break
+			}
+			j++
+			switch c := t[j]; c {
+			case 'b':
+				b.WriteByte('\b')
+			case 'f':
+				b.WriteByte('\f')
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case 'u':
+				r, n := hex4(t[j+1:])
+				if n < 4 {
+					b.WriteString(t[j-1 : j+1+n]) // cut short: as written
+					j += n
+					continue
+				}
+				j += 4
+				if utf16.IsSurrogate(r) && strings.HasPrefix(t[j+1:], `\u`) {
+					if r2, n2 := hex4(t[j+3:]); n2 == 4 {
+						if d := utf16.DecodeRune(r, r2); d != utf8.RuneError {
+							r = d
+							j += 6
+						}
+					}
+				}
+				b.WriteRune(r)
+			default:
+				b.WriteByte(c) // \" \\ \/ and any escape JSON does not define
+			}
+		}
+		if b.Len() > 0 {
+			out = append(out, b.String())
+		}
+		i = j
+	}
+	return out
+}
+
+// hex4 reads up to four hex digits at the start of s: the rune they spell
+// and how many there were.
+func hex4(s string) (rune, int) {
+	var r rune
+	n := 0
+	for ; n < 4 && n < len(s); n++ {
+		c := s[n]
+		switch {
+		case '0' <= c && c <= '9':
+			r = r<<4 | rune(c-'0')
+		case 'a' <= c && c <= 'f':
+			r = r<<4 | rune(c-'a'+10)
+		case 'A' <= c && c <= 'F':
+			r = r<<4 | rune(c-'A'+10)
+		default:
+			return r, n
+		}
+	}
+	return r, n
 }
 
 // ScanText scans text as it reads and, when text is JSON — a tool's

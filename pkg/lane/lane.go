@@ -310,7 +310,9 @@ type reported struct {
 }
 
 // field renders a reported value — a JSON string as its text, anything else
-// as compact JSON — valid UTF-8 and within the field bound.
+// as compact JSON — valid UTF-8 and within the field bound. Compact JSON cut
+// at the bound is a JSON prefix, not JSON; the secret gate reads every string
+// it still holds as decoded (secretscan.JSONText), at push and in the Ledger.
 func field(raw json.RawMessage) string {
 	if len(raw) == 0 || string(raw) == "null" {
 		return ""

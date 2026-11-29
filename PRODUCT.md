@@ -269,12 +269,13 @@ two Trail verbs that read it. Nothing about a run lives anywhere a Capsule does 
   of the day before anything a Capsule says enters the index: a trace record it matches is indexed as
   `[screened: <rule-ids>]` and counted in `screened`, and so is a matching line of a verdict or a claim in
   `entries`. `trail show` applies the same screen to the records and verdicts it prints, and `trail search`
-  does not echo back a query or repository name that is itself secret-shaped. Screening reads text as it
-  reads, not as JSON encodes it — and a field that is itself JSON (a tool's structured input or output) is
-  opened and read as decoded at every depth, at push and in the Ledger alike. A Bench keeps what a lane said
-  only once its Capsule is stored: a lane the gate refused shows in the report, HTML or JSON, as missing proof
-  with its reason and nothing more. The Capsule stays immutable; the index and the output hold rule IDs, never
-  values.
+  does not echo back a query or repository name that is itself secret-shaped. Screening reads text as it reads, not
+  as JSON encodes it — and a field that is itself JSON (a tool's structured input or output) is opened and read as
+  decoded at every depth, at push and in the Ledger alike; one cut at the 16 KiB field bound is no longer JSON, and
+  every string it still holds, the one the cut runs through included, is read as decoded all the same. A Bench keeps
+  what a lane said only once its Capsule is stored: a lane the gate refused shows in the report, HTML or JSON, as
+  missing proof with its reason and nothing more. The Capsule stays immutable; the index and the output hold rule
+  IDs, never values.
 - **Search on demand.** `chimera trail search [text] [--query text] [--kind k] [--slow-over d] [--phase p]
   [--anomalous] [--repo r] [--limit n]` reads the index only — no Capsule is fetched. Every word of the text
   must appear in one record. `--slow-over` keeps runs whose `--phase` (default the total) took longer than a
@@ -483,8 +484,8 @@ are in the transcript in order; verifier records follow harness records, and non
 appended to, left without a trailing newline, or rewritten; a verify-only lane records no prompt; malformed lines,
 unknown kinds, oversized fields, and records past the bound are said; a later lane of a Bench, and an HTTP write
 that waited its turn, are charged the wait as `queued_ms`; a secret in the trace file blocks the Capsule with
-nothing stored, including one that JSON escapes, at any depth of a tool's structured output; and a lane the gate
-refused leaves nothing it said in the Bench report, HTML or JSON.
+nothing stored, including one that JSON escapes, at any depth of a tool's structured output, whole or cut at the
+field bound; and a lane the gate refused leaves nothing it said in the Bench report, HTML or JSON.
 
 **[M3-3] Trace search.** The Ledger (schema 2) adds `traces(capsule, repo, intent, checkpoint, started_at,
 ended_at, model, harness, runner, tags, verdicts, pass, timed, queued_ms, boot_ms, execute_ms, verify_ms,
@@ -493,10 +494,10 @@ record text; a database of an older schema asks for `ledger rebuild`. `chimera t
 show` per §2.7. Tests (`TestM3_3_*`): search by text, kind, repository, phase bound, and anomaly, alone and
 combined, with the documented order and bounds; a Capsule sealed before timing existed is found by total and never
 by phase; incremental `index` and `rebuild` give the same dump with traces in it; a secret in a Capsule already in
-the store — in a trace record or a verdict, verbatim or behind JSON escapes, at any depth of structured tool
-output — is absent from the index, the dump, `ledger query`, every search answer, and `trail show`, which hold the
-rule ID instead; a secret-shaped query, repository name, or address is not echoed back; end to end, a slow run is
-found by `--slow-over` and `--anomalous`, and a fast one is not found by `--slow-over`.
+the store — in a trace record or a verdict, verbatim or behind JSON escapes, at any depth of structured tool output,
+whole or cut at the field bound — is absent from the index, the dump, `ledger query`, every search answer, and
+`trail show`, which hold the rule ID instead; a secret-shaped query, repository name, or address is not echoed back;
+end to end, a slow run is found by `--slow-over` and `--anomalous`, and a fast one is not found by `--slow-over`.
 
 ---
 
