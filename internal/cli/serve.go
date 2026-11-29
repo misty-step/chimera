@@ -47,7 +47,8 @@ type apiServer struct {
 	gate     *secretscan.Scanner
 	started  time.Time
 	mux      *http.ServeMux
-	log      func(format string, a ...any)
+	muxOnce  sync.Once
+	log      func(line string)
 	writerMu sync.Mutex // one writing command at a time; reads run alongside
 }
 
@@ -139,19 +140,29 @@ func (s *apiServer) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		}
 		// The access line carries the path only: a query string or a body may
 		// hold what a flag was given.
-		s.log(`{"at":%q,"method":%q,"path":%q,"status":%d,"exit":%q,"ms":%d}`, began.UTC().Format(time.RFC3339), r.Method, r.URL.Path,
-			w.status, w.Header().Get("X-Chimera-Exit"), time.Since(began).Milliseconds())
+		s.log(strings.TrimSpace(string(encode(accessLine{began.UTC().Format(time.RFC3339), r.Method, r.URL.Path, w.status,
+			w.Header().Get("X-Chimera-Exit"), time.Since(began).Milliseconds()}))))
 	}()
 	s.routes().ServeHTTP(w, r)
 }
 
+// accessLine is one line of the access log.
+type accessLine struct {
+	At     string `json:"at"`
+	Method string `json:"method"`
+	Path   string `json:"path"`
+	Status int    `json:"status"`
+	Exit   string `json:"exit"`
+	MS     int64  `json:"ms"`
+}
+
 // routes is the whole routing table: the health probe, and everything else.
 func (s *apiServer) routes() *http.ServeMux {
-	if s.mux == nil {
+	s.muxOnce.Do(func() {
 		s.mux = http.NewServeMux()
 		s.mux.HandleFunc("/healthz", s.health)
 		s.mux.HandleFunc("/", s.dispatch)
-	}
+	})
 	return s.mux
 }
 
@@ -326,13 +337,16 @@ func decode(w http.ResponseWriter, r *http.Request) (apiRequest, error) {
 	if err != nil {
 		return req, fmt.Errorf("request body unreadable or over %d bytes", maxRequestBody)
 	}
+	// A page cannot send application/json to another origin without asking
+	// first, and this server never says yes. So a POST that declares any
+	// other type, or carries a body and declares none, is refused: a form
+	// post from a page is never a command.
+	declared := r.Header.Get("Content-Type")
+	if mt, _, err := mime.ParseMediaType(declared); (declared != "" || len(bytes.TrimSpace(body)) > 0) && (err != nil || mt != "application/json") {
+		return req, fmt.Errorf("body must be application/json")
+	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		return req, nil
-	}
-	// A page cannot send application/json to another origin without asking
-	// first, and this server never says yes.
-	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
-		return req, fmt.Errorf("body must be application/json")
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
@@ -507,13 +521,13 @@ func runServe(c *ctx) error {
 	}
 	var logMu sync.Mutex
 	s := &apiServer{inv: c.inv, config: c.abs(c.flags["config"]), token: token, sink: sink, gate: gate, started: time.Now(),
-		log: func(format string, a ...any) {
+		log: func(line string) {
 			if c.quiet {
 				return
 			}
 			logMu.Lock()
 			defer logMu.Unlock()
-			fmt.Fprintf(c.inv.Stderr, format+"\n", a...)
+			fmt.Fprintln(c.inv.Stderr, line)
 		}}
 	if inletConfigured(cfg) {
 		// An inlet that cannot tell an owner from anyone else must not start.
@@ -528,7 +542,9 @@ func runServe(c *ctx) error {
 	if err != nil {
 		return &cliError{code: ExitError, object: "--addr", msg: "cannot listen on " + addr, next: "nothing is being served"}
 	}
-	srv := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second}
+	// Every request's context descends from the command's own, so an
+	// interrupt reaches the commands that are running, not only the listener.
+	srv := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return c }}
 	exposed := 0
 	for _, cmd := range commands {
 		if !cmd.Local {
@@ -549,8 +565,9 @@ func runServe(c *ctx) error {
 			return &cliError{code: ExitError, object: "serve", msg: "listener stopped", next: "nothing is being served"}
 		}
 	case <-c.Done():
-		// Interrupted: stop accepting, let running commands see the cancel.
-		shut, cancel := context.WithTimeout(context.WithoutCancel(c), 5*time.Second)
+		// Interrupted: stop accepting. Running commands have seen the cancel
+		// through their request contexts; wait for them to tear down.
+		shut, cancel := context.WithTimeout(context.WithoutCancel(c), 30*time.Second)
 		defer cancel()
 		srv.Shutdown(shut)
 	}

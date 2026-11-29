@@ -107,11 +107,13 @@ func runTrailSearch(c *ctx) error {
 		return failed("ledger", err, "run 'chimera ledger rebuild'")
 	}
 	res.Query, res.Total, res.Runs = q.Text, found.Total, found.Runs
-	// The query is echoed back; one that is itself secret-shaped is not.
+	// The query and the repository are echoed back; a secret-shaped one is not.
 	if cfg, err := c.loadConfig(); err == nil {
 		if gate, err := c.gate(cfg); err == nil {
-			if findings := gate.Scan("", []byte(q.Text)); len(findings) > 0 {
-				res.Query = "[screened: " + strings.Join(secretscan.Rules(findings), ", ") + "]"
+			for _, echoed := range []*string{&res.Query, &res.Repo} {
+				if findings := gate.Scan("", []byte(*echoed)); len(findings) > 0 {
+					*echoed = "[screened: " + strings.Join(secretscan.Rules(findings), ", ") + "]"
+				}
 			}
 		}
 	}
@@ -190,7 +192,8 @@ func (c *ctx) traceAddress(arg string) (capsule.Address, error) {
 	}
 	m := abbrevAddrRE.FindStringSubmatch(arg)
 	if m == nil {
-		return "", usageErr(arg, "not a capsule address (want sha256:<64 hex> or an abbreviation of at least 6 hex)", "nothing fetched")
+		// The argument is not repeated: whatever it is, it is not an address.
+		return "", usageErr("address", "not a capsule address (want sha256:<64 hex> or an abbreviation of at least 6 hex)", "nothing fetched")
 	}
 	l, err := c.openLedger()
 	if err != nil {
@@ -203,18 +206,20 @@ func (c *ctx) traceAddress(arg string) (capsule.Address, error) {
 	}
 	switch len(matches) {
 	case 0:
-		return "", &cliError{code: ExitError, object: arg, msg: "no indexed trace has this address", next: "run 'chimera ledger index', or pass the full address"}
+		return "", &cliError{code: ExitError, object: m[1], msg: "no indexed trace has this address", next: "run 'chimera ledger index', or pass the full address"}
 	case 1:
 		return capsule.Address(matches[0]), nil
 	}
-	return "", usageErr(arg, fmt.Sprintf("abbreviation matches %d traces", len(matches)), "pass more of the address")
+	return "", usageErr(m[1], fmt.Sprintf("abbreviation matches %d traces", len(matches)), "pass more of the address")
 }
 
 // screenEvent withholds a record the current gate matches: the Capsule was
 // screened when it was written, but the gate's terms may have grown since.
 func screenEvent(gate *secretscan.Scanner, e lane.Event) (lane.Event, bool) {
-	raw, _ := json.Marshal(e)
-	findings := gate.Scan("", raw)
+	// The fields as they read, not as JSON encodes them: an escape must not
+	// hide a value from the gate.
+	text := strings.Join(append([]string{e.Line, e.Body, e.Input, e.Output, e.Name, e.Path, e.ID, e.Criterion, e.Step}, e.Argv...), "\n")
+	findings := gate.Scan("", []byte(text))
 	if len(findings) == 0 {
 		return e, false
 	}
@@ -260,8 +265,14 @@ func runTrailShow(c *ctx) error {
 		StartedAt: m.StartedAt, EndedAt: m.EndedAt, Tags: m.Tags, Kind: kind, Records: []lane.Event{}, Verdicts: []capsule.Verdict{}}
 	if vs, err := l.Verdicts(); err == nil && len(vs) > 0 {
 		res.Verdicts, res.Pass = vs, true
-		for _, v := range vs {
+		for i, v := range vs {
 			res.Pass = res.Pass && v.Pass
+			// A verdict's words come from the verifier: screened like any record.
+			if findings := gate.Scan("", []byte(v.ID+"\n"+v.Criterion+"\n"+v.Evidence)); len(findings) > 0 {
+				mark := "[screened: " + strings.Join(secretscan.Rules(findings), ", ") + "]"
+				res.Verdicts[i] = capsule.Verdict{ID: mark, Criterion: mark, Pass: v.Pass, Evidence: mark}
+				res.Screened++
+			}
 		}
 	}
 	if metrics, ok := l.Metrics(); ok {

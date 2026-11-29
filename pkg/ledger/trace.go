@@ -455,3 +455,25 @@ func traceSnippet(text string, words []string) string {
 	}
 	return out + "…"
 }
+
+// screenEntries withholds, line by line, what the gate matches in the rows a
+// Capsule yields (verdict criteria and evidence, claims): the same screen as
+// for trace records, so no row derived from a Capsule can repeat a value the
+// gate of the day knows.
+func screenEntries(gate *secretscan.Scanner, entries []Entry) {
+	if gate == nil {
+		gate = secretscan.New(nil)
+	}
+	for i := range entries {
+		if len(gate.Scan("", []byte(entries[i].Body))) == 0 {
+			continue
+		}
+		lines := strings.Split(entries[i].Body, "\n")
+		for j, line := range lines {
+			if findings := gate.Scan("", []byte(line)); len(findings) > 0 {
+				lines[j] = screenedText(findings)
+			}
+		}
+		entries[i].Body = strings.Join(lines, "\n")
+	}
+}

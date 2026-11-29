@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -28,7 +27,7 @@ func testServer(t *testing.T, dir, cfg string, env map[string]string, tweak func
 		full[k] = v
 	}
 	s := &apiServer{inv: Invocation{Dir: dir, Env: func(k string) string { return full[k] }}, config: cfg, token: full["CHIMERA_SERVE_TOKEN"],
-		gate: secretscan.New(nil), started: time.Now(), log: func(string, ...any) {}}
+		gate: secretscan.New(nil), started: time.Now(), log: func(string) {}}
 	if tweak != nil {
 		tweak(s)
 	}
@@ -625,6 +624,119 @@ func TestM3_1_ServerErrorsAreForwardedToTheEnvSuppliedSink(t *testing.T) {
 	if !found {
 		t.Fatal("CHIMERA_SENTRY_DSN is not treated as a secret")
 	}
-	_ = os.Getenv
 	_ = filepath.Join
+}
+
+// An interrupt reaches the commands that are running, not only the listener:
+// the lane is cancelled, its sandbox is torn down, and serve exits.
+func TestM3_1_InterruptingServeCancelsARunningCommand(t *testing.T) {
+	repo, cfg, _ := traceFixture(t)
+	hang := writeConfig(t, strings.Replace(readFile(t, cfg), `"AGENT_SLEEP=1 sh agent.sh"`, `"AGENT_SLEEP=60 sh agent.sh"`, 1))
+	full := map[string]string{"HOME": t.TempDir()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stdout, stderr syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- Run(ctx, Invocation{Args: []string{"serve", "--addr", "127.0.0.1:0", "--config", hang}, Dir: repo, Stdout: &stdout, Stderr: &stderr,
+			Env: func(k string) string { return full[k] }})
+	}()
+	listening := regexp.MustCompile(`listening on http://\S+:(\d+) `)
+	var m []string
+	for deadline := time.Now().Add(10 * time.Second); m == nil && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		m = listening.FindStringSubmatch(stderr.String())
+	}
+	if m == nil {
+		t.Fatalf("never listened: %q", stderr.String())
+	}
+	base := "http://127.0.0.1:" + m[1]
+	// The first requests arrive together: the routing table is built once.
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if r := call(t, "GET", base+"/v1/version", "", nil); r.status != 200 {
+				t.Errorf("first request: %+v", r)
+			}
+		}()
+	}
+	wg.Wait()
+	// A path with control bytes is still one valid JSON access line.
+	call(t, "GET", base+"/v1/%7f%01x", "", nil)
+
+	replied := make(chan reply, 1)
+	go func() { replied <- call(t, "POST", base+"/v1/run", `{"flags":{"intent":"folio","lane":"slow"}}`, nil) }()
+	// Wait until the lane's sandbox exists, then interrupt.
+	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(gitOut(t, repo, "worktree", "list"), "chimera-lane-") && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	began := time.Now()
+	cancel()
+	select {
+	case code := <-done:
+		if code != ExitOK {
+			t.Fatalf("serve exited %d", code)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("serve did not stop: the running command never saw the interrupt")
+	}
+	if waited := time.Since(began); waited > 15*time.Second {
+		t.Fatalf("serve took %s to stop", waited)
+	}
+	select {
+	case r := <-replied:
+		if r.status == 200 {
+			t.Fatalf("the cancelled run answered 200: %+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancelled request never returned")
+	}
+	if list := gitOut(t, repo, "worktree", "list"); strings.Contains(list, "chimera-lane-") {
+		t.Fatalf("the lane's sandbox outlived the interrupt:\n%s", list)
+	}
+	lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
+	if len(lines) < 18 {
+		t.Fatalf("access log: %q", stderr.String())
+	}
+	for _, line := range lines[1:] {
+		var entry accessLine
+		if !strings.HasPrefix(line, "{") {
+			continue // the lane's own progress and error lines
+		}
+		if err := json.Unmarshal([]byte(line), &entry); err != nil || entry.Method == "" || entry.Status == 0 {
+			t.Fatalf("access line is not JSON: %q", line)
+		}
+	}
+}
+
+// A POST that declares any type but JSON is never a command, body or no
+// body: a form posted by a page carries a type, and it is not this one.
+func TestM3_1_OnlyJSONPostsAreCommands(t *testing.T) {
+	repo, cfg, _ := traceFixture(t)
+	srv := testServer(t, repo, cfg, nil, nil)
+	post := func(contentType, body string) int {
+		req, _ := http.NewRequest("POST", srv.URL+"/v1/version", strings.NewReader(body))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, c := range []struct {
+		contentType, body string
+		want              int
+	}{
+		{"application/json", `{}`, 200}, {"application/json; charset=utf-8", `{"flags":{}}`, 200}, {"application/json", ``, 200}, {"", ``, 200},
+		{"text/plain", ``, 400}, {"text/plain", ` `, 400}, {"application/x-www-form-urlencoded", `a=b`, 400}, {"multipart/form-data; boundary=x", ``, 400},
+		{"", `{}`, 400}, {"text/plain", `{}`, 400},
+	} {
+		if got := post(c.contentType, c.body); got != c.want {
+			t.Errorf("Content-Type %q body %q: %d, want %d", c.contentType, c.body, got, c.want)
+		}
+	}
 }

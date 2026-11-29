@@ -397,6 +397,7 @@ func indexCapsules(ctx context.Context, tx *sql.Tx, store objstore.Store, gate *
 			st.Rejected++
 			continue
 		}
+		screenEntries(gate, entries)
 		// One Capsule's rows go in atomically; a Capsule whose rows cannot be
 		// inserted is rejected alone and never takes the index down with it.
 		if _, err := tx.ExecContext(ctx, "SAVEPOINT capsule"); err != nil {

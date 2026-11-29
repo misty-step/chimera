@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -128,10 +129,76 @@ func (g *gateWalk) readAll(r io.Reader) ([]byte, bool) {
 	return data, true
 }
 
+// decoded scans what JSON says once it is read. An escape hides a value from
+// a scan of the bytes — `pa55\\word` on disk is `pa55\word` to whoever
+// decodes the record — so every string that does not appear verbatim in its
+// line is scanned as decoded. A member that is one JSON document is taken
+// whole (reported at line 1); otherwise each line that is a JSON value is
+// taken alone, which is every record of a transcript. seen are the findings
+// the scan of the bytes already made: a rule found there on the same line
+// (anywhere, for a whole document) is not reported a second time.
+func (g *gateWalk) decoded(data []byte, seen []secretscan.Finding) {
+	if !bytes.Contains(data, []byte(`\`)) {
+		return // no escapes: the bytes are the text
+	}
+	whole := false
+	found := func(line int, rule string) bool {
+		for _, f := range seen {
+			if f.Rule == rule && (whole || f.Line == line) {
+				return true
+			}
+		}
+		return false
+	}
+	scan := func(line int, raw []byte, v any) {
+		var walk func(any)
+		walk = func(v any) {
+			switch x := v.(type) {
+			case string:
+				if x == "" || bytes.Contains(raw, []byte(x)) {
+					return // verbatim in the bytes already scanned
+				}
+				for _, f := range g.scanner.Scan(g.member, []byte(x)) {
+					if !found(line, f.Rule) {
+						g.out = append(g.out, secretscan.Finding{Path: g.member, Line: line, Col: 1, Rule: f.Rule})
+					}
+				}
+			case []any:
+				for _, e := range x {
+					walk(e)
+				}
+			case map[string]any:
+				for k, e := range x {
+					walk(k)
+					walk(e)
+				}
+			}
+		}
+		walk(v)
+	}
+	var doc any
+	if json.Unmarshal(data, &doc) == nil {
+		whole = true
+		scan(1, data, doc)
+		return
+	}
+	for i, line := range bytes.Split(data, []byte("\n")) {
+		if !bytes.Contains(line, []byte(`\`)) {
+			continue
+		}
+		var v any
+		if json.Unmarshal(line, &v) == nil {
+			scan(i+1, line, v)
+		}
+	}
+}
+
 func (g *gateWalk) walk(name string, data []byte, depth int) {
-	g.out = append(g.out, g.scanner.Scan(g.member, data)...)
+	seen := g.scanner.Scan(g.member, data)
+	g.out = append(g.out, seen...)
 	kind := sniff(name, data)
 	if kind == plain {
+		g.decoded(data, seen)
 		return
 	}
 	if kind == opaque || depth >= maxNesting {

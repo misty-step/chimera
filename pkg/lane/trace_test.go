@@ -230,23 +230,64 @@ func TestM3_2_TraceRecordsAreBoundedAndWhatIsCutIsSaid(t *testing.T) {
 	for i := 0; i < maxTraceRecords+5; i++ {
 		b.WriteString(`{"kind":"note","text":"n"}` + "\n")
 	}
-	if got := r.ingest("harness", []byte(b.String()), 0); got != maxTraceRecords+5 {
-		t.Fatalf("consumed %d lines", got)
-	}
+	r.ingest("harness", []byte(b.String()), nil)
 	if len(r.events) != maxTraceRecords+1 || !strings.Contains(r.events[len(r.events)-1].Body, "5 records of trace.jsonl from the harness exceed the 2000-record bound") {
 		t.Fatalf("%d events, last %+v", len(r.events), r.events[len(r.events)-1])
 	}
 	// One oversized field is cut at the bound and says how much is missing.
 	r = &recorder{checkpoint: "ckpt"}
 	big, _ := json.Marshal(map[string]string{"kind": "tool", "name": "cat", "output": strings.Repeat("x", maxTraceField+100)})
-	r.ingest("harness", big, 0)
+	r.ingest("harness", big, nil)
 	if out := r.events[0].Output; len(out) > maxTraceField+40 || !strings.HasSuffix(out, "…[100 more bytes]") {
 		t.Fatalf("output is %d bytes ending %q", len(out), out[len(out)-24:])
 	}
 	// Empty and absent files add nothing.
 	r = &recorder{checkpoint: "ckpt"}
-	if r.ingest("harness", nil, 0) != 0 || r.ingest("harness", []byte("\n\n"), 0) != 0 || len(r.events) != 0 {
+	r.ingest("harness", nil, nil)
+	r.ingest("harness", []byte("\n\n"), nil)
+	if len(r.events) != 0 {
 		t.Fatalf("%+v", r.events)
+	}
+	// JSON that is not a record — no kind — is malformed, not an empty note.
+	r = &recorder{checkpoint: "ckpt"}
+	r.ingest("harness", []byte("{}\nnull\n[1]\n{\"kind\":\"note\",\"text\":\"real\"}\n"), nil)
+	if len(r.events) != 2 || r.events[0].Body != "real" || !strings.Contains(r.events[1].Body, "3 lines of trace.jsonl from the harness are not JSON records") {
+		t.Fatalf("%+v", r.events)
+	}
+}
+
+// The verifier's records are whatever the trace file holds beyond what the
+// harness left. No record is lost to how either of them wrote the file.
+func TestM3_2_VerifierRecordsAreNeverLostToHowTheFileWasWritten(t *testing.T) {
+	kinds := func(r *recorder) string {
+		var out []string
+		for _, e := range r.events {
+			out = append(out, e.Step+":"+e.Event+":"+e.Body)
+		}
+		return strings.Join(out, " | ")
+	}
+	note := func(text string) string { return `{"kind":"note","text":"` + text + `"}` }
+	for name, c := range map[string]struct{ harness, after, want string }{
+		"appended":                      {note("h1") + "\n", note("h1") + "\n" + note("v1") + "\n", "harness:note:h1 | verifier:note:v1"},
+		"appended, no trailing newline": {note("h1"), note("h1") + note("v1") + "\n" + note("v2"), "harness:note:h1 | verifier:note:v1 | verifier:note:v2"},
+		"appended after a newline":      {note("h1"), note("h1") + "\n" + note("v1"), "harness:note:h1 | verifier:note:v1"},
+		"untouched":                     {note("h1") + "\n", note("h1") + "\n", "harness:note:h1"},
+		"rewritten with fewer lines": {note("h1") + "\n" + note("h2") + "\n", note("v1") + "\n",
+			"harness:note:h1 | harness:note:h2 | lane:note:trace.jsonl was rewritten by the verifier; every record in it is attributed to the verifier | verifier:note:v1"},
+		"rewritten with more lines": {note("h1") + "\n", note("v1") + "\n" + note("v2") + "\n",
+			"harness:note:h1 | lane:note:trace.jsonl was rewritten by the verifier; every record in it is attributed to the verifier | verifier:note:v1 | verifier:note:v2"},
+		"no harness": {"", note("v1") + "\r\n" + note("v2") + "\r\n", "verifier:note:v1 | verifier:note:v2"},
+	} {
+		r := &recorder{checkpoint: "ckpt"}
+		var seen []byte
+		if c.harness != "" {
+			r.ingest("harness", []byte(c.harness), nil)
+			seen = []byte(c.harness)
+		}
+		r.ingest("verifier", []byte(c.after), seen)
+		if got := kinds(r); got != c.want {
+			t.Errorf("%s:\n got %s\nwant %s", name, got, c.want)
+		}
 	}
 }
 

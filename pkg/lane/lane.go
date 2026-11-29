@@ -336,18 +336,24 @@ func bound(s string) string {
 	return s
 }
 
-// ingest adds the records of a trace file from line `from` on, attributed to
-// step, and returns how many lines it has now consumed. A line that is not a
-// record is counted and said, so a malformed report never passes as silence.
-func (r *recorder) ingest(step string, data []byte, from int) int {
-	text := strings.TrimRight(string(data), "\n")
-	if strings.TrimSpace(text) == "" {
-		return from
+// ingest adds the records of a trace file, attributed to step. seen is what
+// an earlier step's read of the same file returned: when the file still
+// begins with it, only what follows is new; when it does not, the file was
+// rewritten, every record in it is this step's, and that is said. A line
+// that is not a record is counted and said, so a malformed report never
+// passes as silence.
+func (r *recorder) ingest(step string, data, seen []byte) {
+	fresh := data
+	switch {
+	case len(seen) == 0:
+	case bytes.HasPrefix(data, seen):
+		fresh = data[len(seen):]
+	default:
+		r.add(Event{Event: "note", Step: "lane", Body: fmt.Sprintf("%s was rewritten by the %s; every record in it is attributed to the %s", TraceFile, step, step)})
 	}
-	lines := strings.Split(text, "\n")
 	malformed, dropped := 0, 0
-	for i := from; i < len(lines); i++ {
-		line := strings.TrimSpace(lines[i])
+	for _, raw := range strings.Split(string(fresh), "\n") {
+		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
 		}
@@ -356,8 +362,8 @@ func (r *recorder) ingest(step string, data []byte, from int) int {
 			continue
 		}
 		var rep reported
-		if json.Unmarshal([]byte(line), &rep) != nil {
-			malformed++
+		if json.Unmarshal([]byte(line), &rep) != nil || rep.Kind == "" {
+			malformed++ // not JSON, or JSON that is not a record (no kind)
 			continue
 		}
 		e := Event{Step: step, Name: bound(rep.Name), Body: bound(rep.Text), Input: field(rep.Input), Output: field(rep.Output),
@@ -379,10 +385,6 @@ func (r *recorder) ingest(step string, data []byte, from int) int {
 	if dropped > 0 {
 		r.add(Event{Event: "note", Step: "lane", Body: fmt.Sprintf("%d records of %s from the %s exceed the %d-record bound", dropped, TraceFile, step, maxTraceRecords)})
 	}
-	if len(lines) > from {
-		return len(lines)
-	}
-	return from
 }
 
 // vars are the fields a command template may use.
@@ -512,7 +514,7 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	// Harness. The boot phase ends here: everything before this line was
 	// provisioning.
 	booted := now()
-	traced := 0 // lines of the trace file already in the transcript
+	var traced []byte // the trace file as the harness left it
 	var hres ExecResult
 	hargv, herr := render(spec.Harness.Argv, v)
 	if spec.VerifyOnly {
@@ -527,7 +529,8 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		hres = ws.Exec(ctx, hargv, env, spec.Harness.Timeout)
 		rec.exec("harness", spec.Harness.Argv, hres)
 		if raw, err := ws.Read(ctx, TraceFile); err == nil {
-			traced = rec.ingest("harness", raw, 0)
+			rec.ingest("harness", raw, nil)
+			traced = raw
 		}
 	}
 	if ctx.Err() != nil {

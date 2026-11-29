@@ -102,14 +102,16 @@ POST /v1/inlet/nit          the Inlet (PRODUCT.md §2.6), when the inlet block i
   The server's own refusals: `401` no or wrong token, `403` wrong host or origin, `404` no such command, `405`
   wrong method (a `GET` on a command that writes), `500` a server error.
 - **Requests are synchronous.** The connection is the job: hanging up cancels the command, as an interrupt
-  does at a terminal. One writing command runs at a time; reads run alongside. A lane's wait for its turn is
-  its `queued_ms`.
+  does at a terminal; interrupting the server cancels every command it is running and waits for their
+  cleanup. One writing command runs at a time; reads run alongside. A lane's wait for its turn is its
+  `queued_ms`.
 - **Closed by default.** Without `CHIMERA_SERVE_TOKEN` the server listens on loopback only, refuses to start
   on any other address, and refuses a request whose `Host` is not loopback. With it, every `/v1` request needs
   `Authorization: Bearer <token>`. A request carrying another origin's `Origin` is refused either way, and a
-  body must be `application/json`. `/healthz` needs no token. The Inlet endpoint is guarded by the Inlet's own
+  `POST` must be `application/json`: one that declares any other type, or sends a body and declares none, is
+  refused (a `POST` with neither a type nor a body is the command with no arguments). `/healthz` needs no token. The Inlet endpoint is guarded by the Inlet's own
   rules, not the token: its callers hold an edge session.
-- **stderr is the access log**: one JSON line per request with time, method, path, status, exit code, and
+- **stderr is the access log**: one JSON object per request with time, method, path, status, exit code, and
   milliseconds. Never a query string, a body, or a header.
 
 ---

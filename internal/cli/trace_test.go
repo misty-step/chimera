@@ -316,3 +316,90 @@ func TestM3_3_SecretsNeverReachTraceSearchOrShow(t *testing.T) {
 	}
 	assertNoTerm(t, dump, token)
 }
+
+// Screening reads text as it reads, not as JSON encodes it, and covers a
+// verifier's words as well as a harness's: a Capsule that reached the store
+// past an older gate gives up neither through the index, the dump, a query,
+// nor 'trail show'.
+func TestM3_3_ScreeningCoversDecodedTextVerdictsAndEchoedArguments(t *testing.T) {
+	repo, cfg, state := traceFixture(t)
+	term := "hunter2&pepper<salt>" + genTerm(t) // a denylist term JSON would escape
+	token := "ghp_" + strings.Repeat("c", 35) + "9"
+	deny := filepath.Join(state, "denylist.txt")
+	writeFiles(t, state, map[string]string{"denylist.txt": term + "\n"})
+	env := map[string]string{"CHIMERA_TENANT_DENYLIST_FILE": deny}
+	c := func(args ...string) result { return run(t, repo, env, append(args, "--config", cfg)...) }
+
+	good := decodeJSON[runResult](t, c("run", "--intent", "folio", "--lane", "fast", "--json"))
+	store := objstore.NewDir(filepath.Join(state, "store"))
+	l, err := capsule.Get(context.Background(), store, capsule.Address(good.Capsule))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := l.WriteDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	transcript, _ := capsule.Unzstd(l.Members[capsule.MemberTranscript])
+	leaked, _ := json.Marshal(lane.Event{Seq: 98, Checkpoint: l.Manifest.Checkpoint, Event: "tool", Step: "harness", Name: "cat", Output: "password is " + term})
+	verdicts, _ := json.Marshal([]capsule.Verdict{{ID: "[M3-3]", Criterion: "deploy succeeds", Pass: false, Evidence: "exit 1: TOKEN=" + token}})
+	writeFiles(t, dir, map[string]string{capsule.MemberTranscript: string(capsule.Zstd(append(transcript, append(leaked, '\n')...))), capsule.MemberVerdicts: string(verdicts)})
+	addr, err := capsule.Pack(dir, capsule.Meta{Intent: l.Manifest.Intent, Checkpoint: l.Manifest.Checkpoint, Repo: l.Manifest.Repo, Lane: l.Manifest.Lane, Tags: []string{"ungated"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed, err := capsule.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The gate of today would refuse it: the escaped term is read as decoded.
+	if r := c("capsule", "push", dir); r.code != ExitError || !strings.Contains(r.stderr, "secret gate: 2 findings (rule denylist-term, forge-token)") {
+		t.Fatalf("%+v", r)
+	}
+	for name, data := range packed.Members {
+		store.Put(context.Background(), addr.Key(name), data)
+	}
+	store.Put(context.Background(), addr.Key(capsule.ManifestName), packed.Raw)
+	if r := c("ledger", "index"); r.code != ExitOK {
+		t.Fatalf("%+v", r)
+	}
+	leaks := func(r result) {
+		t.Helper()
+		assertNoTerm(t, r, token)
+		assertNoTerm(t, r, term)
+		// Nor in the form JSON would give the term.
+		assertNoTerm(t, r, strings.NewReplacer("&", `&`, "<", `<`, ">", `>`).Replace(term))
+	}
+	sj := c("trail", "show", string(addr), "--json")
+	show := decodeJSON[showResult](t, sj)
+	if sj.code != ExitOK || show.Screened != 2 || len(show.Verdicts) != 1 || show.Verdicts[0].Evidence != "[screened: forge-token]" || show.Verdicts[0].Pass {
+		t.Fatalf("screened=%d verdicts=%+v", show.Screened, show.Verdicts)
+	}
+	leaks(sj)
+	sh := c("trail", "show", string(addr))
+	if sh.code != ExitOK || !strings.Contains(sh.stdout, "[screened: denylist-term]") {
+		t.Fatalf("%+v", sh)
+	}
+	leaks(sh)
+	for _, args := range [][]string{{"ledger", "dump"}, {"ledger", "query", "deploy", "--json"}, {"ledger", "query", "exit"}, {"trail", "search", "--query", "password", "--json"},
+		{"trail", "search", "--query", "screened", "--json"}, {"preflight", "greet.sh", "--failure", "exit 1: TOKEN=" + token}} {
+		r := c(args...)
+		if r.code != ExitOK {
+			t.Fatalf("%v: %+v", args, r)
+		}
+		leaks(r)
+	}
+	if d := c("ledger", "dump"); !strings.Contains(d.stdout, "[screened: forge-token]") || !strings.Contains(d.stdout, "[screened: denylist-term]") {
+		t.Fatal("the dump does not say what was withheld")
+	}
+	// What a caller typed is not echoed back when it is secret-shaped.
+	rj := c("trail", "search", "--repo", token, "--json")
+	if res := decodeJSON[searchResult](t, rj); res.Repo != "[screened: forge-token]" || res.Total != 0 {
+		t.Fatalf("%+v", rj)
+	}
+	leaks(rj)
+	bad := c("trail", "show", token)
+	if bad.code != ExitUsage || bad.stderr != "chimera: trail show: address: not a capsule address (want sha256:<64 hex> or an abbreviation of at least 6 hex); nothing fetched\n" {
+		t.Fatalf("%+v", bad)
+	}
+}

@@ -87,7 +87,9 @@ cas/sha256-<hex>/
 - **Secret gate.** Built-in rules (cloud access keys, forge tokens, chat tokens, PEM private keys, JWTs,
   high-entropy values assigned to `key|secret|token|password` names) plus every value from the tenant block of
   the loaded config, plus the optional tenant denylist. Findings report `member:line:col rule-id` and never the
-  matched value. There is no silent redaction; redaction is an explicit, recorded step before packing.
+  matched value. There is no silent redaction; redaction is an explicit, recorded step before packing. JSON is
+  read as well as scanned: a string whose escapes hide it from the bytes (a secret holding `\`, `"`, or `&`) is
+  scanned as decoded, in every transcript line and every JSON member.
 - **Provenance.** `chimera why <file:line>` runs `git blame --porcelain` for that line, parses the commit's
   trailers, fetches the Capsule, and prints Intent, Capsule, lane, and the verdicts covering that file.
 
@@ -229,9 +231,11 @@ two Trail verbs that read it. Nothing about a run lives anywhere a Capsule does 
   ```
 
   Those join the transcript in order, attributed to `step: harness` or `step: verifier`: claims, recorded as
-  given. `input` and `output` may be any JSON. At most 2000 reported records per lane and 16 KiB per field; a
-  line that is not a record, a record past the bound, and bytes cut from a field are each said in the
-  transcript, never dropped silently. An unknown `kind` is kept as a `note` that names it.
+  given. The verifier's records are whatever the file holds beyond what the harness left; if the verifier
+  rewrote the file instead, every record in it is the verifier's and the transcript says so. `input` and
+  `output` may be any JSON. At most 2000 reported records per lane and 16 KiB per field; a line that is not a
+  record (not JSON, or JSON with no `kind`), a record past the bound, and bytes cut from a field are each said
+  in the transcript, never dropped silently. An unknown `kind` is kept as a `note` that names it.
 - **Timing.** `metrics.json` carries `timing`, integer milliseconds measured at four boundaries of one clock, so
   the five phases sum to the total exactly:
 
@@ -257,9 +261,12 @@ two Trail verbs that read it. Nothing about a run lives anywhere a Capsule does 
 - **Screened before storage, twice.** The secret gate scans the transcript like every other member: a secret
   in a harness's output or in its trace file refuses the whole Capsule before the first request (§2.1), so it
   is never stored and never indexed. And because a gate's terms grow, the Ledger screens again with the gate
-  of the day before a record enters the index: a record it matches is indexed as `[screened: <rule-ids>]` and
-  counted in `screened`. `trail show` applies the same screen to what it prints. The Capsule stays immutable;
-  the index and the output hold rule IDs, never values.
+  of the day before anything a Capsule says enters the index: a trace record it matches is indexed as
+  `[screened: <rule-ids>]` and counted in `screened`, and so is a matching line of a verdict or a claim in
+  `entries`. `trail show` applies the same screen to the records and verdicts it prints, and `trail search`
+  does not echo back a query or repository name that is itself secret-shaped. Screening reads text as it
+  reads, not as JSON encodes it. The Capsule stays immutable; the index and the output hold rule IDs, never
+  values.
 - **Search on demand.** `chimera trail search [text] [--query text] [--kind k] [--slow-over d] [--phase p]
   [--anomalous] [--repo r] [--limit n]` reads the index only — no Capsule is fetched. Every word of the text
   must appear in one record. `--slow-over` keeps runs whose `--phase` (default the total) took longer than a
@@ -453,8 +460,9 @@ never touches paths outside the fence.
   for a set of commands the HTTP body is byte-identical to the command line's `--json` and the status is the
   exit code (`0→200`, `1→422`, `2→400`, `3→202`); a command that writes refuses `GET`; a missing or wrong
   token is `401`, a non-loopback host without a token and a cross-origin request are `403`, and `serve`
-  refuses a non-loopback address without a token; a panic is `500`, forwarded to the sink with its message
-  screened; a nit sent from the command line and over HTTP is triaged or, for an owner, becomes a task Intent,
+  refuses a non-loopback address without a token; a `POST` that declares any type but JSON is refused, body or
+  no body; interrupting `serve` cancels the command that is running and tears its sandbox down; a panic is
+  `500`, forwarded to the sink with its message screened; a nit sent from the command line and over HTTP is triaged or, for an owner, becomes a task Intent,
   and the inbox lists it; half an `inlet` block refuses to start.
 
 **[M3-2] Trace capture and wall-clock timing.** Every lane records the trace and the timing of §2.7 in its
@@ -462,10 +470,11 @@ Capsule; `run --json` and each Bench lane report `timing` and `scope`. Tests (`T
 clock the five phases are exact, sum to `total_ms`, and the budget and anomaly flag follow from the scope; a
 lane within budget is not an anomaly; the prompt, the harness's reported prompt, tool calls (string and
 structured), decision, and artifact, the sealed artifacts with hashes, and one record per phase are in the
-transcript in order; verifier records follow harness records; a verify-only lane records no prompt; malformed
-lines, unknown kinds, oversized fields, and records past the bound are said; a later lane of a Bench, and an
-HTTP write that waited its turn, are charged the wait as `queued_ms`; a secret in the trace file blocks the
-Capsule with nothing stored.
+transcript in order; verifier records follow harness records, and none is lost whether the file was appended
+to, left without a trailing newline, or rewritten; a verify-only lane records no prompt; malformed lines,
+unknown kinds, oversized fields, and records past the bound are said; a later lane of a Bench, and an HTTP
+write that waited its turn, are charged the wait as `queued_ms`; a secret in the trace file blocks the Capsule
+with nothing stored, including one that JSON escapes.
 
 **[M3-3] Trace search.** The Ledger (schema 2) adds `traces(capsule, repo, intent, checkpoint, started_at,
 ended_at, model, harness, runner, tags, verdicts, pass, timed, queued_ms, boot_ms, execute_ms, verify_ms,
@@ -474,8 +483,9 @@ trace record text; a database of an older schema asks for `ledger rebuild`. `chi
 `chimera trail show` per §2.7. Tests (`TestM3_3_*`): search by text, kind, repository, phase bound, and
 anomaly, alone and combined, with the documented order and bounds; a Capsule sealed before timing existed is
 found by total and never by phase; incremental `index` and `rebuild` give the same dump with traces in it; a
-secret in a Capsule already in the store is absent from the index, the dump, every search answer, and `trail
-show`, which hold the rule ID instead; a secret-shaped query is not echoed back; end to end, a slow run is
+secret in a Capsule already in the store — in a trace record or a verdict, verbatim or behind JSON escapes —
+is absent from the index, the dump, `ledger query`, every search answer, and `trail show`, which hold the rule
+ID instead; a secret-shaped query, repository name, or address is not echoed back; end to end, a slow run is
 found by `--slow-over` and `--anomalous`, and a fast one is not found by `--slow-over`.
 
 ---
