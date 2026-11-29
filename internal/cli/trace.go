@@ -107,6 +107,14 @@ func runTrailSearch(c *ctx) error {
 		return failed("ledger", err, "run 'chimera ledger rebuild'")
 	}
 	res.Query, res.Total, res.Runs = q.Text, found.Total, found.Runs
+	// The query is echoed back; one that is itself secret-shaped is not.
+	if cfg, err := c.loadConfig(); err == nil {
+		if gate, err := c.gate(cfg); err == nil {
+			if findings := gate.Scan("", []byte(q.Text)); len(findings) > 0 {
+				res.Query = "[screened: " + strings.Join(secretscan.Rules(findings), ", ") + "]"
+			}
+		}
+	}
 	if c.json {
 		return c.emitJSON(res)
 	}
@@ -259,6 +267,7 @@ func runTrailShow(c *ctx) error {
 	if metrics, ok := l.Metrics(); ok {
 		res.WallMS, res.Timing, res.Scope = metrics.WallMS, metrics.Timing, metrics.Scope
 	}
+	withheld := map[int]bool{} // seq of every record the gate matched
 	for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
 		var ev lane.Event
 		if json.Unmarshal([]byte(line), &ev) != nil || ev.Event == "" {
@@ -268,6 +277,7 @@ func runTrailShow(c *ctx) error {
 		ev, screened := screenEvent(gate, ev)
 		if screened {
 			res.Screened++
+			withheld[ev.Seq] = true
 		}
 		if kind == "" || ev.Event == kind {
 			res.Records = append(res.Records, ev)
@@ -291,7 +301,11 @@ func runTrailShow(c *ctx) error {
 	rows = append(rows, []string{"RECORDS", fmt.Sprintf("%d of %d", len(res.Records), res.Total)})
 	recs := [][]string{{"SEQ", "KIND", "STEP", "RECORD"}}
 	for _, ev := range res.Records {
-		recs = append(recs, []string{strconv.Itoa(ev.Seq), ev.Event, dash(ev.Step), oneLine(ev.Text(), 160)})
+		text := ev.Text()
+		if withheld[ev.Seq] {
+			text = ev.Body // the marker: which rules matched, never what
+		}
+		recs = append(recs, []string{strconv.Itoa(ev.Seq), ev.Event, dash(ev.Step), oneLine(text, 160)})
 	}
 	fmt.Fprint(c.inv.Stdout, grid(rows)+"\n"+grid(recs))
 	return nil

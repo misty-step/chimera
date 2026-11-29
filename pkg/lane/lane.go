@@ -195,7 +195,8 @@ func (e Event) SearchText() string {
 	case "prompt", "decision", "note":
 		return e.Body
 	case "tool":
-		return strings.TrimSpace(e.Name + "\n" + e.Input + "\n" + e.Output)
+		// The call on one line, what it answered on the next.
+		return strings.TrimSpace(strings.TrimSpace(e.Name+" "+e.Input) + "\n" + e.Output)
 	case "artifact":
 		return strings.TrimSpace(e.Path + " " + e.Body)
 	}

@@ -1,0 +1,283 @@
+package lane
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"chimera/pkg/capsule"
+)
+
+// scripted is a clock that advances by the next step on every reading, so a
+// test knows every boundary a lane measures.
+func scripted(steps ...time.Duration) func() time.Time {
+	now := time.Date(2026, 11, 26, 19, 0, 0, 0, time.UTC)
+	i := 0
+	return func() time.Time {
+		if i < len(steps) {
+			now = now.Add(steps[i])
+		}
+		i++
+		return now
+	}
+}
+
+// tracingHarness fixes the typo and reports what it did in the trace file.
+var tracingHarness = Command{Timeout: 20 * time.Second, Argv: []string{"sh", "-c", `
+printf '%s\n' '{"kind":"prompt","text":"system: you fix shell scripts"}' >> "$CHIMERA_TRACE_FILE"
+printf '%s\n' '{"kind":"tool","name":"grep","input":"grep -n helo greet.sh","output":"2:echo helo","exit":0,"wall_ms":7}' >> "$CHIMERA_TRACE_FILE"
+printf '%s\n' '{"kind":"decision","text":"the greeting is misspelled"}' >> "$CHIMERA_TRACE_FILE"
+sed -i.bak s/helo/hello/ greet.sh && rm greet.sh.bak
+printf '%s\n' '{"kind":"tool","name":"edit","input":{"file":"greet.sh","with":"hello"},"output":["1 replacement"]}' >> "$CHIMERA_TRACE_FILE"
+printf '%s\n' '{"kind":"artifact","path":"greet.sh","text":"fixed greeting"}' >> "$CHIMERA_TRACE_FILE"
+printf '%s\n' 'this line is not json' >> "$CHIMERA_TRACE_FILE"
+printf '%s\n' '{"kind":"musing","text":"an unknown kind"}' >> "$CHIMERA_TRACE_FILE"
+echo fixed`}}
+
+func TestM3_2_LaneRecordsPromptToolCallsDecisionsArtifactsAndPhases(t *testing.T) {
+	dir, base := fixture(t)
+	c := cell(dir, base, "tracing-agent", tracingHarness)
+	c.Lane.Prompt = "You are a careful engineer."
+	spec := Spec{Intent: c.Fixture.Intent, Repo: c.Fixture.Repo, RepoDir: dir, BaseSHA: base, Lane: c.Lane, Brief: c.Fixture.Brief,
+		Harness: c.Harness, Verifier: c.Fixture.Verifier,
+		// The clock is read at five boundaries: start, booted, executed,
+		// verified, ended. The work was requested 700ms before the start.
+		Now:    scripted(0, 300*time.Millisecond, 4*time.Second, 500*time.Millisecond, 200*time.Millisecond),
+		Budget: Budget{Base: 3 * time.Second, PerLine: time.Second},
+	}
+	spec.QueuedAt = time.Date(2026, 11, 26, 19, 0, 0, 0, time.UTC).Add(-700 * time.Millisecond)
+	res, err := Execute(context.Background(), Local{}, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Passed() {
+		t.Fatalf("verdicts: %+v", res.Verdicts)
+	}
+
+	// Timing: exact, and the phases sum to the total.
+	tm := res.Metrics.Timing
+	if tm == nil || res.Metrics.Scope == nil {
+		t.Fatalf("metrics: %+v", res.Metrics)
+	}
+	want := capsule.Timing{QueuedMS: 700, BootMS: 300, ExecuteMS: 4000, VerifyMS: 500, CollectMS: 200, TotalMS: 5700,
+		BudgetMS: 3000 + 2*1000, Anomaly: true, Dominant: "execute"}
+	if *tm != want {
+		t.Fatalf("timing\n got %+v\nwant %+v", *tm, want)
+	}
+	if *res.Metrics.Scope != (capsule.Scope{Files: 1, Lines: 2}) || res.Metrics.WallMS != 5000 {
+		t.Fatalf("scope %+v wall %d", *res.Metrics.Scope, res.Metrics.WallMS)
+	}
+	// The same numbers are what the sealed Capsule holds.
+	l, err := capsule.Load(res.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, ok := l.Metrics()
+	if !ok || sealed.Timing == nil || *sealed.Timing != want {
+		t.Fatalf("sealed metrics: %+v", sealed)
+	}
+
+	// The transcript, in order: what was asked, what the harness says it did,
+	// what the lane sealed, where the time went.
+	raw, err := capsule.Unzstd(l.Members[capsule.MemberTranscript])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []Event
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var e Event
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("transcript line is not JSON: %q", line)
+		}
+		events = append(events, e)
+	}
+	find := func(kind, step string) []Event {
+		var out []Event
+		for _, e := range events {
+			if e.Event == kind && e.Step == step {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	if p := find("prompt", "lane"); len(p) != 1 || p[0].Body != "You are a careful engineer.\n\ngreet.sh must print hello" {
+		t.Fatalf("lane prompt: %+v", p)
+	}
+	if p := find("prompt", "harness"); len(p) != 1 || p[0].Body != "system: you fix shell scripts" {
+		t.Fatalf("harness prompt: %+v", p)
+	}
+	tools := find("tool", "harness")
+	if len(tools) != 2 || tools[0].Name != "grep" || tools[0].Input != "grep -n helo greet.sh" || tools[0].Output != "2:echo helo" ||
+		tools[0].Exit == nil || *tools[0].Exit != 0 || tools[0].WallMS == nil || *tools[0].WallMS != 7 {
+		t.Fatalf("tools: %+v", tools)
+	}
+	// Structured input and output are kept as compact JSON.
+	if tools[1].Input != `{"file":"greet.sh","with":"hello"}` || tools[1].Output != `["1 replacement"]` {
+		t.Fatalf("structured tool call: %+v", tools[1])
+	}
+	if d := find("decision", "harness"); len(d) != 1 || d[0].Body != "the greeting is misspelled" {
+		t.Fatalf("decision: %+v", d)
+	}
+	if a := find("artifact", "harness"); len(a) != 1 || a[0].Path != "greet.sh" || a[0].SHA256 != "" {
+		t.Fatalf("reported artifact: %+v", a)
+	}
+	// An unknown kind is kept as a note that names it; a malformed line is said.
+	notes := append(find("note", "harness"), find("note", "lane")...)
+	if len(notes) != 2 || notes[0].Name != "musing" || !strings.Contains(notes[1].Body, "1 lines of trace.jsonl from the harness are not JSON records") {
+		t.Fatalf("notes: %+v", notes)
+	}
+	// Artifacts the lane sealed carry their hash and size.
+	sealedArtifacts := find("artifact", "lane")
+	if len(sealedArtifacts) != 3 || sealedArtifacts[0].Path != capsule.MemberDiff || len(sealedArtifacts[0].SHA256) != 64 ||
+		sealedArtifacts[0].Size == nil || *sealedArtifacts[0].Size != int64(len(l.Members[capsule.MemberDiff])) {
+		t.Fatalf("sealed artifacts: %+v", sealedArtifacts)
+	}
+	phases := find("phase", "lane")
+	if len(phases) != 5 {
+		t.Fatalf("phases: %+v", phases)
+	}
+	for i, name := range capsule.Phases {
+		ms, _ := want.Phase(name)
+		if phases[i].Name != name || phases[i].WallMS == nil || *phases[i].WallMS != ms {
+			t.Fatalf("phase %s: %+v", name, phases[i])
+		}
+	}
+	if events[0].Event != "start" || events[len(events)-1].Event != "end" {
+		t.Fatalf("transcript is not bracketed: %s … %s", events[0].Event, events[len(events)-1].Event)
+	}
+	for i, e := range events {
+		if e.Seq != i+1 || e.Checkpoint != res.Checkpoint {
+			t.Fatalf("event %d: seq %d checkpoint %q", i, e.Seq, e.Checkpoint)
+		}
+	}
+	// Every record kind renders as one transcript line.
+	for _, e := range events {
+		if e.Event == "exec" || e.Event == "output" {
+			continue // a command's own argv and output, as they were
+		}
+		if e.Text() == "" || strings.Contains(e.Text(), "\n") {
+			t.Fatalf("%s renders as %q", e.Event, e.Text())
+		}
+	}
+	if s := tools[0].SearchText(); !strings.Contains(s, "grep") || !strings.Contains(s, "2:echo helo") {
+		t.Fatalf("tool search text: %q", s)
+	}
+	if phases[0].SearchText() != "" {
+		t.Fatal("bookkeeping is searchable")
+	}
+}
+
+func TestM3_2_WithinBudgetIsNotAnAnomalyAndUnqueuedWorkWaitsZero(t *testing.T) {
+	dir, base := fixture(t)
+	c := cell(dir, base, "good-agent", goodHarness)
+	res, err := Execute(context.Background(), Local{}, Spec{Intent: c.Fixture.Intent, Repo: c.Fixture.Repo, RepoDir: dir, BaseSHA: base,
+		Lane: c.Lane, Harness: c.Harness, Verifier: c.Fixture.Verifier,
+		Now: scripted(0, 100*time.Millisecond, time.Second, 200*time.Millisecond, 50*time.Millisecond)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm := res.Metrics.Timing
+	// Default budget: 5m plus 6s for each of the two changed lines.
+	if tm.QueuedMS != 0 || tm.TotalMS != 1350 || tm.BudgetMS != 300000+2*6000 || tm.Anomaly || tm.Dominant != "execute" {
+		t.Fatalf("%+v", tm)
+	}
+}
+
+func TestM3_2_VerifierRecordsFollowTheHarnessRecordsAndAVerifyOnlyLaneHasNoPrompt(t *testing.T) {
+	dir, base := fixture(t)
+	c := cell(dir, base, "tracing-agent", tracingHarness)
+	reporting := Command{Timeout: 20 * time.Second, Argv: []string{"sh", "-c",
+		`printf '%s\n' '{"kind":"tool","name":"sh","input":"sh greet.sh","output":"hello"}' >> "$CHIMERA_TRACE_FILE"; sh verify/check.sh`}}
+	res, err := Execute(context.Background(), Local{}, Spec{Intent: c.Fixture.Intent, Repo: c.Fixture.Repo, RepoDir: dir, BaseSHA: base,
+		Lane: c.Lane, Brief: c.Fixture.Brief, Harness: c.Harness, Verifier: reporting})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var harness, verifierSeq []int
+	for _, e := range res.Transcript {
+		if e.Event == "tool" && e.Step == "harness" {
+			harness = append(harness, e.Seq)
+		}
+		if e.Event == "tool" && e.Step == "verifier" {
+			verifierSeq = append(verifierSeq, e.Seq)
+		}
+	}
+	// The harness's two tool calls are not repeated under the verifier.
+	if len(harness) != 2 || len(verifierSeq) != 1 || verifierSeq[0] < harness[1] {
+		t.Fatalf("harness %v verifier %v", harness, verifierSeq)
+	}
+
+	only, err := Execute(context.Background(), Local{}, Spec{Intent: c.Fixture.Intent, Repo: c.Fixture.Repo, RepoDir: dir, BaseSHA: base,
+		Lane: c.Lane, Brief: c.Fixture.Brief, Verifier: c.Fixture.Verifier, VerifyOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range only.Transcript {
+		if e.Event == "prompt" {
+			t.Fatalf("a verify-only lane recorded a prompt: %+v", e)
+		}
+	}
+	if only.Metrics.Timing == nil || *only.Metrics.Scope != (capsule.Scope{}) {
+		t.Fatalf("verify-only metrics: %+v", only.Metrics)
+	}
+}
+
+func TestM3_2_TraceRecordsAreBoundedAndWhatIsCutIsSaid(t *testing.T) {
+	r := &recorder{checkpoint: "ckpt"}
+	var b strings.Builder
+	for i := 0; i < maxTraceRecords+5; i++ {
+		b.WriteString(`{"kind":"note","text":"n"}` + "\n")
+	}
+	if got := r.ingest("harness", []byte(b.String()), 0); got != maxTraceRecords+5 {
+		t.Fatalf("consumed %d lines", got)
+	}
+	if len(r.events) != maxTraceRecords+1 || !strings.Contains(r.events[len(r.events)-1].Body, "5 records of trace.jsonl from the harness exceed the 2000-record bound") {
+		t.Fatalf("%d events, last %+v", len(r.events), r.events[len(r.events)-1])
+	}
+	// One oversized field is cut at the bound and says how much is missing.
+	r = &recorder{checkpoint: "ckpt"}
+	big, _ := json.Marshal(map[string]string{"kind": "tool", "name": "cat", "output": strings.Repeat("x", maxTraceField+100)})
+	r.ingest("harness", big, 0)
+	if out := r.events[0].Output; len(out) > maxTraceField+40 || !strings.HasSuffix(out, "…[100 more bytes]") {
+		t.Fatalf("output is %d bytes ending %q", len(out), out[len(out)-24:])
+	}
+	// Empty and absent files add nothing.
+	r = &recorder{checkpoint: "ckpt"}
+	if r.ingest("harness", nil, 0) != 0 || r.ingest("harness", []byte("\n\n"), 0) != 0 || len(r.events) != 0 {
+		t.Fatalf("%+v", r.events)
+	}
+}
+
+// The secret gate stands between a trace and the store: a secret a harness
+// reports in its trace file blocks the whole Capsule, exactly as one in its
+// output does. Nothing is stored, so nothing can be searched.
+func TestM3_2_SecretInTraceFileBlocksTheCapsuleBeforeStorage(t *testing.T) {
+	dir, base := fixture(t)
+	deps, store := testDeps(t)
+	leak := Command{Timeout: 20 * time.Second, Argv: []string{"sh", "-c",
+		`printf '{"kind":"tool","name":"env","output":"TOKEN=ghp_%s"}\n' "$(printf %036d 7 | tr 0 a)" >> "$CHIMERA_TRACE_FILE"`}}
+	rep := mustRun(t, Plan{ID: "leak", K: 1, Cells: []Cell{cell(dir, base, "leaky", leak)}}, deps)
+	l := rep.Cells[0].Lanes[0]
+	if l.Capsule != "" || l.Pass || !strings.Contains(l.Error, "secret gate") || strings.Contains(l.Error, "ghp_") {
+		t.Fatalf("%+v", l)
+	}
+	if addrs, _ := capsule.List(context.Background(), store); len(addrs) != 0 {
+		t.Fatalf("capsule stored despite the gate: %v", addrs)
+	}
+}
+
+func TestM3_2_LaterLanesOfABenchAreChargedTheirWait(t *testing.T) {
+	dir, base := fixture(t)
+	deps, _ := testDeps(t)
+	// One reading when the bench is accepted, then five per lane.
+	deps.Now = scripted(0,
+		0, 0, 2*time.Second, 0, 0,
+		0, 0, 2*time.Second, 0, 0)
+	rep := mustRun(t, Plan{ID: "queue", K: 2, Cells: []Cell{cell(dir, base, "good-agent", goodHarness)}}, deps)
+	first, second := rep.Cells[0].Lanes[0].Timing, rep.Cells[0].Lanes[1].Timing
+	if first == nil || second == nil || first.QueuedMS != 0 || second.QueuedMS != 2000 || second.TotalMS != 4000 || second.ExecuteMS != 2000 {
+		t.Fatalf("first %+v second %+v", first, second)
+	}
+}

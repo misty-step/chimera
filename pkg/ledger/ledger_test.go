@@ -617,3 +617,10 @@ func TestM1_3_PreflightJSONIsAlwaysValidAndPrintable(t *testing.T) {
 		t.Fatalf("%q", Printable("a\x1b[1mb\tc\u009bd\n"))
 	}
 }
+
+func writeBytes(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}

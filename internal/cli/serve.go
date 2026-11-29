@@ -57,6 +57,16 @@ type apiRequest struct {
 	Flags map[string]json.RawMessage `json:"flags"`
 }
 
+// encode renders an object exactly as a command's --json does: one line, no
+// HTML escaping, so both surfaces answer the same bytes.
+func encode(v any) []byte {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.Encode(v)
+	return b.Bytes()
+}
+
 func loopbackHost(host string) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
@@ -70,11 +80,10 @@ func loopbackHost(host string) bool {
 }
 
 func (s *apiServer) fail(w http.ResponseWriter, status, code int, command, message string) {
-	raw, _ := json.Marshal(errorJSON{Schema: "chimera.error/v1", Code: code, Command: command, Message: message, Findings: []any{}})
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Chimera-Exit", strconv.Itoa(code))
 	w.WriteHeader(status)
-	w.Write(append(raw, '\n'))
+	w.Write(encode(errorJSON{Schema: "chimera.error/v1", Code: code, Command: command, Message: message, Findings: []any{}}))
 }
 
 // guard decides who may reach the command endpoints. With a token, its
@@ -166,10 +175,9 @@ func (s *apiServer) dispatch(w http.ResponseWriter, r *http.Request) {
 			s.fail(w, http.StatusMethodNotAllowed, ExitUsage, "", "serve: /v1 answers GET; nothing was attempted")
 			return
 		}
-		raw, _ := json.Marshal(helpData(func(*command) bool { return true }))
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Chimera-Exit", "0")
-		w.Write(append(raw, '\n'))
+		w.Write(encode(helpData(func(*command) bool { return true })))
 	case strings.HasPrefix(path, "/v1/"):
 		if !s.guard(w, r) {
 			return
@@ -193,7 +201,7 @@ func (s *apiServer) health(w http.ResponseWriter, _ *http.Request) {
 			exposed++
 		}
 	}
-	raw, _ := json.Marshal(struct {
+	body := encode(struct {
 		Schema   string `json:"schema"`
 		Status   string `json:"status"`
 		Version  string `json:"version"`
@@ -205,7 +213,7 @@ func (s *apiServer) health(w http.ResponseWriter, _ *http.Request) {
 		UptimeMS int64  `json:"uptime_ms"`
 	}{"chimera.health/v1", "ok", v.Version, v.Revision, v.Modified, v.Go, exposed, s.inlet != nil, time.Since(s.started).Milliseconds()})
 	w.Header().Set("Content-Type", "application/json")
-	w.Write(append(raw, '\n'))
+	w.Write(body)
 }
 
 func commandAt(path string) *command {

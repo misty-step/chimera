@@ -337,7 +337,7 @@ func (l *Ledger) SearchTraces(ctx context.Context, q TraceQuery) (*TraceResult, 
 				hits.Close()
 				return nil, err
 			}
-			h.Snippet = snippet(text, words)
+			h.Snippet = traceSnippet(text, words)
 			run.Hits = append(run.Hits, h)
 		}
 		if err := hits.Err(); err != nil {
@@ -408,4 +408,50 @@ func (l *Ledger) TracesByPrefix(ctx context.Context, prefix string) ([]string, e
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// maxTraceSnippet bounds one hit, in runes.
+const maxTraceSnippet = 120
+
+// traceSnippet picks the line of a record that holds the most query words
+// (the first such line; the first non-empty line when there are no words),
+// collapsed, and cut to a window around the first word it holds.
+func traceSnippet(text string, words []string) string {
+	best, bestCount := "", -1
+	for _, line := range strings.Split(text, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		low, count := strings.ToLower(line), 0
+		for _, w := range words {
+			if strings.Contains(low, strings.ToLower(w)) {
+				count++
+			}
+		}
+		if count > bestCount {
+			best, bestCount = line, count
+		}
+	}
+	r := []rune(oneLine(Printable(best)))
+	if len(r) <= maxTraceSnippet {
+		return string(r)
+	}
+	start := 0
+	low := strings.ToLower(string(r))
+	for _, w := range words {
+		if i := strings.Index(low, strings.ToLower(w)); i >= 0 {
+			if at := len([]rune(low[:i])) - maxTraceSnippet/3; at > start {
+				start = at
+			}
+			break
+		}
+	}
+	if start+maxTraceSnippet > len(r) {
+		start = len(r) - maxTraceSnippet
+	}
+	out := string(r[start : start+maxTraceSnippet-1])
+	if start > 0 {
+		out = "…" + string(r[start+1:start+maxTraceSnippet-1])
+	}
+	return out + "…"
 }
