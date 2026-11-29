@@ -382,7 +382,7 @@ func TestM3_1_HTTPAnswersWhatTheCommandLineAnswers(t *testing.T) {
 
 // A lane requested while another write is running waits its turn, and the
 // wait is its queued phase.
-func TestM3_1_AWriteThatWaitsItsTurnIsChargedTheWait(t *testing.T) {
+func TestM3_2_AnHTTPWriteThatWaitsItsTurnIsChargedTheWait(t *testing.T) {
 	repo, cfg, _ := traceFixture(t)
 	srv := testServer(t, repo, cfg, nil, nil)
 	var wg sync.WaitGroup
