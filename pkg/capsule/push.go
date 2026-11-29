@@ -151,30 +151,20 @@ func (g *gateWalk) decoded(data []byte, seen []secretscan.Finding) {
 		return false
 	}
 	scan := func(line int, raw []byte, v any) {
-		var walk func(any)
-		walk = func(v any) {
-			switch x := v.(type) {
-			case string:
-				if x == "" || bytes.Contains(raw, []byte(x)) {
-					return // verbatim in the bytes already scanned
-				}
-				for _, f := range g.scanner.Scan(g.member, []byte(x)) {
-					if !found(line, f.Rule) {
-						g.out = append(g.out, secretscan.Finding{Path: g.member, Line: line, Col: 1, Rule: f.Rule})
-					}
-				}
-			case []any:
-				for _, e := range x {
-					walk(e)
-				}
-			case map[string]any:
-				for k, e := range x {
-					walk(k)
-					walk(e)
+		// Every string, opened again wherever it is JSON text: a tool's
+		// structured output is JSON compacted into a field the transcript
+		// encodes once more, so one decoding still leaves a value escaped.
+		secretscan.WalkJSON(v, func(x string) {
+			if bytes.Contains(raw, []byte(x)) {
+				return // verbatim in the bytes already scanned
+			}
+			for _, f := range g.scanner.Scan(g.member, []byte(x)) {
+				if !found(line, f.Rule) {
+					seen = append(seen, secretscan.Finding{Path: g.member, Line: line, Rule: f.Rule})
+					g.out = append(g.out, secretscan.Finding{Path: g.member, Line: line, Col: 1, Rule: f.Rule})
 				}
 			}
-		}
-		walk(v)
+		})
 	}
 	var doc any
 	if json.Unmarshal(data, &doc) == nil {

@@ -216,10 +216,11 @@ func (c *ctx) traceAddress(arg string) (capsule.Address, error) {
 // screenEvent withholds a record the current gate matches: the Capsule was
 // screened when it was written, but the gate's terms may have grown since.
 func screenEvent(gate *secretscan.Scanner, e lane.Event) (lane.Event, bool) {
-	// The fields as they read, not as JSON encodes them: an escape must not
-	// hide a value from the gate.
+	// The fields as they read, not as JSON encodes them, and structured
+	// JSON fields opened as decoded: an escape must not hide a value from the
+	// gate. The same screen the Ledger applies before it indexes a record.
 	text := strings.Join(append([]string{e.Line, e.Body, e.Input, e.Output, e.Name, e.Path, e.ID, e.Criterion, e.Step}, e.Argv...), "\n")
-	findings := gate.Scan("", []byte(text))
+	findings := ledger.ScreenEvent(gate, e, text)
 	if len(findings) == 0 {
 		return e, false
 	}
@@ -268,7 +269,11 @@ func runTrailShow(c *ctx) error {
 		for i, v := range vs {
 			res.Pass = res.Pass && v.Pass
 			// A verdict's words come from the verifier: screened like any record.
-			if findings := gate.Scan("", []byte(v.ID+"\n"+v.Criterion+"\n"+v.Evidence)); len(findings) > 0 {
+			findings := gate.Scan("", []byte(v.ID+"\n"+v.Criterion+"\n"+v.Evidence))
+			for _, field := range []string{v.ID, v.Criterion, v.Evidence} {
+				findings = append(findings, gate.ScanText("", field)...)
+			}
+			if len(findings) > 0 {
 				mark := "[screened: " + strings.Join(secretscan.Rules(findings), ", ") + "]"
 				res.Verdicts[i] = capsule.Verdict{ID: mark, Criterion: mark, Pass: v.Pass, Evidence: mark}
 				res.Screened++

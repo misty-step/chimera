@@ -403,3 +403,129 @@ func TestM3_3_ScreeningCoversDecodedTextVerdictsAndEchoedArguments(t *testing.T)
 		t.Fatalf("%+v", bad)
 	}
 }
+
+// structuredAgent reports a tool call whose input and output are JSON objects,
+// not strings, with a denylisted value holding backslashes deep inside the
+// output: the transcript compacts the object into a string field and encodes
+// it again, so one decoding still leaves the value escaped.
+// The value is read from a file outside the repository ($1), JSON-escaped.
+const structuredAgent = `#!/bin/sh
+printf '{"kind":"tool","name":"vault","input":{"path":"kv/app"},"output":{"env":{"SECRET":"%s"},"ok":true},"exit":0}\n' "$(cat "$1")" >> "$CHIMERA_TRACE_FILE"
+echo read
+`
+
+// Structured tool output is screened as decoded at every depth: a lane whose
+// harness reports it is refused before storage, and a Capsule that holds it
+// past an older gate gives it up neither to the index after a rebuild, nor to
+// search, nor to 'trail show'.
+func TestM3_3_StructuredToolOutputWithBackslashesIsScreenedRecursively(t *testing.T) {
+	core := genTerm(t)
+	term := `pa55\` + core + `\word` // a denylist canary holding backslashes
+	escaped := strings.ReplaceAll(term, `\`, `\\`)
+	repo := fixtureRepo(t, map[string]string{
+		"greet.sh": "#!/bin/sh\necho helo\n", "verify/check.sh": greetVerifier, "agent.sh": tracingAgent,
+		"struct.sh": structuredAgent, "PRODUCT.md": "# product\ngreeting must say hello\n", "DESIGN.md": "# design\n",
+	})
+	state := t.TempDir()
+	deny := filepath.Join(state, "denylist.txt")
+	writeFiles(t, state, map[string]string{"denylist.txt": term + "\n", "secret.json-escaped": escaped})
+	cfg := writeConfig(t, `store:
+  endpoint: file://`+filepath.Join(state, "store")+`
+ledger:
+  path: `+filepath.Join(state, "ledger.db")+`
+harnesses:
+  fast-agent: { command: ["sh", "agent.sh"], timeout: 30s }
+  struct-agent: { command: ["sh", "struct.sh", "`+filepath.Join(state, "secret.json-escaped")+`"], timeout: 30s }
+verifiers:
+  default: { command: ["sh", "verify/check.sh"], timeout: 30s }
+lanes:
+  fast: { model: example-model, harness: fast-agent }
+  structured: { model: example-model, harness: struct-agent }
+`)
+	env := map[string]string{"CHIMERA_TENANT_DENYLIST_FILE": deny}
+	c := func(args ...string) result { return run(t, repo, env, append(args, "--config", cfg)...) }
+	leaks := func(r result) {
+		t.Helper()
+		assertNoTerm(t, r, core) // the canary in any encoding: decoded, escaped once, or twice
+	}
+	store := objstore.NewDir(filepath.Join(state, "store"))
+
+	// At push: the lane is refused before the first request.
+	r := c("run", "--intent", "folio", "--lane", "structured", "--json")
+	if r.code != ExitError || !strings.Contains(r.stderr, "secret gate") || !strings.Contains(r.stderr, "denylist-term") || !strings.Contains(r.stderr, "nothing uploaded") {
+		t.Fatalf("%+v", r)
+	}
+	leaks(r)
+	if addrs, _ := capsule.List(context.Background(), store); len(addrs) != 0 {
+		t.Fatalf("stored despite the gate: %v", addrs)
+	}
+
+	// A Capsule written past an older gate, holding the record exactly as a
+	// lane writes structured output: compact JSON in the output field.
+	good := decodeJSON[runResult](t, c("run", "--intent", "folio", "--lane", "fast", "--json"))
+	l, err := capsule.Get(context.Background(), store, capsule.Address(good.Capsule))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := l.WriteDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	transcript, _ := capsule.Unzstd(l.Members[capsule.MemberTranscript])
+	output := `{"env":{"SECRET":"` + escaped + `"},"ok":true}`
+	leaked, _ := json.Marshal(lane.Event{Seq: 97, Checkpoint: l.Manifest.Checkpoint, Event: "tool", Step: "harness", Name: "vault", Input: `{"path":"kv/app"}`, Output: output})
+	if strings.Contains(string(leaked), term) || strings.Contains(string(leaked), escaped) && !strings.Contains(string(leaked), `\\\\`) {
+		t.Fatalf("the record does not hide the canary behind two encodings: %s", leaked)
+	}
+	writeFiles(t, dir, map[string]string{capsule.MemberTranscript: string(capsule.Zstd(append(transcript, append(leaked, '\n')...)))})
+	addr, err := capsule.Pack(dir, capsule.Meta{Intent: l.Manifest.Intent, Checkpoint: l.Manifest.Checkpoint, Repo: l.Manifest.Repo, Lane: l.Manifest.Lane, Tags: []string{"ungated"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed, err := capsule.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := c("capsule", "push", dir); r.code != ExitError || !strings.Contains(r.stderr, "secret gate: 1 findings (rule denylist-term)") {
+		t.Fatalf("%+v", r)
+	}
+	for name, data := range packed.Members {
+		store.Put(context.Background(), addr.Key(name), data)
+	}
+	store.Put(context.Background(), addr.Key(capsule.ManifestName), packed.Raw)
+
+	// On historical rebuild: scrubbed from the index, search, and show.
+	if r := c("ledger", "rebuild"); r.code != ExitOK {
+		t.Fatalf("%+v", r)
+	}
+	for _, q := range []string{"vault", "SECRET", "pa55", "kv"} {
+		s := c("trail", "search", "--query", q, "--json")
+		if res := decodeJSON[searchResult](t, s); res.Total != 0 {
+			t.Fatalf("%q found: %+v", q, s)
+		}
+		leaks(s)
+	}
+	s := c("trail", "search", "--query", "screened", "--json")
+	res := decodeJSON[searchResult](t, s)
+	if res.Total != 1 || res.Runs[0].Capsule != string(addr) || res.Runs[0].Screened != 1 || res.Runs[0].Hits[0].Snippet != "[screened: denylist-term]" {
+		t.Fatalf("%+v", s)
+	}
+	leaks(s)
+	sj := c("trail", "show", string(addr), "--json")
+	if show := decodeJSON[showResult](t, sj); show.Screened != 1 {
+		t.Fatalf("screened=%d", show.Screened)
+	}
+	leaks(sj)
+	sh := c("trail", "show", string(addr))
+	if sh.code != ExitOK || !strings.Contains(sh.stdout, "[screened: denylist-term]") {
+		t.Fatalf("%+v", sh)
+	}
+	leaks(sh)
+	for _, args := range [][]string{{"ledger", "dump"}, {"ledger", "query", "vault", "--json"}} {
+		r := c(args...)
+		if r.code != ExitOK {
+			t.Fatalf("%v: %+v", args, r)
+		}
+		leaks(r)
+	}
+}

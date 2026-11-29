@@ -71,3 +71,33 @@ func TestM3_2_GateReadsJSONStringsAsDecoded(t *testing.T) {
 		t.Fatalf("%+v", findings)
 	}
 }
+
+// A tool's structured output is a JSON object compacted into a string field
+// that the transcript encodes again: the gate opens every string that is JSON
+// text and reads what it says, however deep, so a value holding backslashes
+// two encodings down is still found.
+func TestM3_2_GateReadsStructuredToolOutputRecursively(t *testing.T) {
+	secret := `pa55\vault\word-9931-xyz`
+	gate := secretscan.New([]secretscan.Term{{Value: secret, Rule: secretscan.RuleDenylistTerm}})
+	inner, _ := json.Marshal(map[string]any{"env": map[string]any{"SECRET": secret, "list": []any{1, "x"}}, "ok": true})
+	twice, _ := json.Marshal(string(inner)) // a string output that is itself JSON text of JSON text
+	for name, output := range map[string]string{"object": string(inner), "string-of-object": string(twice)} {
+		record, _ := json.Marshal(map[string]any{"event": "tool", "name": "vault", "output": output})
+		transcript := []byte(`{"event":"start"}` + "\n" + string(record) + "\n")
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, MemberTranscript), Zstd(transcript), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Pack(dir, Meta{Intent: "folio:" + strings.Repeat("9", 64), Checkpoint: "ckpt_01HF7YAT02R6VD6GGABK0CNJ1E"}); err != nil {
+			t.Fatal(err)
+		}
+		l, err := Load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		findings := Gate(l, gate)
+		if len(findings) != 1 || findings[0].Path != MemberTranscript || findings[0].Line != 2 || findings[0].Rule != secretscan.RuleDenylistTerm {
+			t.Errorf("%s: %+v", name, findings)
+		}
+	}
+}

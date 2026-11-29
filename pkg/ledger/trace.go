@@ -92,6 +92,30 @@ func screenedText(findings []secretscan.Finding) string {
 	return "[screened: " + strings.Join(secretscan.Rules(findings), ", ") + "]"
 }
 
+// ScreenEvent is what the gate finds in one trace record: every field as it
+// reads, not as JSON encodes it, and every field that holds JSON — a tool's
+// structured input or output — opened and read as decoded, however deep, so
+// no escape hides a value from the gate. text is the record as indexed.
+func ScreenEvent(gate *secretscan.Scanner, ev lane.Event, text string) []secretscan.Finding {
+	findings := gate.Scan("", []byte(text))
+	rules := map[string]bool{}
+	for _, f := range findings {
+		rules[f.Rule] = true
+	}
+	for _, field := range append([]string{ev.Line, ev.Body, ev.Input, ev.Output, ev.Name, ev.Path, ev.ID, ev.Criterion, ev.Step}, ev.Argv...) {
+		if field == "" {
+			continue
+		}
+		for _, f := range gate.ScanText("", field) {
+			if !rules[f.Rule] {
+				rules[f.Rule] = true
+				findings = append(findings, f)
+			}
+		}
+	}
+	return findings
+}
+
 // DeriveTrace maps one verified Capsule to its trace rows. gate screens every
 // record's text before it can enter the index; nil means the built-in rules.
 // A Capsule without a transcript has no trace.
@@ -154,7 +178,7 @@ func DeriveTrace(l *capsule.Local, gate *secretscan.Scanner) (*Trace, []TraceRec
 		if seq <= 0 {
 			seq = i + 1
 		}
-		if findings := gate.Scan("", []byte(text)); len(findings) > 0 {
+		if findings := ScreenEvent(gate, ev, text); len(findings) > 0 {
 			text = screenedText(findings)
 			t.Screened++
 		}
@@ -465,15 +489,18 @@ func screenEntries(gate *secretscan.Scanner, entries []Entry) {
 		gate = secretscan.New(nil)
 	}
 	for i := range entries {
-		if len(gate.Scan("", []byte(entries[i].Body))) == 0 {
-			continue
-		}
 		lines := strings.Split(entries[i].Body, "\n")
+		hit := false
 		for j, line := range lines {
-			if findings := gate.Scan("", []byte(line)); len(findings) > 0 {
+			// A line that is JSON (verdict evidence quoting structured
+			// output) is read as decoded, like a trace record.
+			if findings := gate.ScanText("", line); len(findings) > 0 {
+				hit = true
 				lines[j] = screenedText(findings)
 			}
 		}
-		entries[i].Body = strings.Join(lines, "\n")
+		if hit {
+			entries[i].Body = strings.Join(lines, "\n")
+		}
 	}
 }
