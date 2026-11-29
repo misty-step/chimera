@@ -312,6 +312,12 @@ func Pack(dir string, meta Meta) (Address, error) {
 	if err != nil {
 		return "", err
 	}
+	return writeManifest(dir, meta, members)
+}
+
+// writeManifest writes the canonical capsule.json for members (sorted by
+// path) and meta, and returns the Capsule's address.
+func writeManifest(dir string, meta Meta, members []Member) (Address, error) {
 	tagSet := map[string]bool{}
 	for _, t := range meta.Tags {
 		if t = strings.TrimSpace(t); t != "" {

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"text/template"
@@ -527,6 +526,12 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		rec.add(Event{Event: "output", Step: "harness", Line: hres.Err})
 	} else {
 		hres = ws.Exec(ctx, hargv, env, spec.Harness.Timeout)
+	}
+	// The execute phase is the harness and nothing else: it ends the moment
+	// the subprocess exits, before a byte of what it reported is fetched or
+	// parsed — a large trace is the lane's work to read, not the harness's.
+	executed := now()
+	if !spec.VerifyOnly && herr == nil && len(hargv) > 0 {
 		rec.exec("harness", spec.Harness.Argv, hres)
 		if raw, err := ws.Read(ctx, TraceFile); err == nil {
 			rec.ingest("harness", raw, nil)
@@ -536,7 +541,6 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	executed := now()
 	switch {
 	case hres.TimedOut:
 		addVerdict(capsule.Verdict{ID: "harness", Criterion: "harness completes within its timeout", Pass: false,
@@ -653,6 +657,47 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	artifact("proof/harness.log", hres.Output)
 	artifact("proof/verifier.log", vres.Output)
 
+	// Seal everything the timing does not depend on before the clock stops:
+	// the transcript is serialized and compressed, every member written and
+	// hashed. What remains after the clock is the timing itself — the phase
+	// records and metrics.json, a few hundred bytes that cannot hold their own
+	// duration — appended as a second zstd frame and hashed forward.
+	dir, err := os.MkdirTemp("", "chimera-capsule-")
+	if err != nil {
+		return nil, fmt.Errorf("cannot create capsule directory")
+	}
+	defer func() {
+		if err != nil {
+			os.RemoveAll(dir)
+		}
+	}()
+	encode := func(events []Event) []byte {
+		var b bytes.Buffer
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false)
+		for _, e := range events {
+			enc.Encode(e)
+		}
+		return b.Bytes()
+	}
+	sealer := capsule.NewSealer(dir)
+	body := len(rec.events)
+	vjson, _ := json.MarshalIndent(verdicts, "", "  ")
+	for _, m := range []struct {
+		name string
+		data []byte
+	}{
+		{capsule.MemberTranscript, capsule.Zstd(encode(rec.events))},
+		{capsule.MemberDiff, diff},
+		{capsule.MemberVerdicts, append(vjson, '\n')},
+		{"proof/harness.log", hres.Output},
+		{"proof/verifier.log", vres.Output},
+	} {
+		if err = sealer.Write(m.name, m.data); err != nil {
+			return nil, err
+		}
+	}
+
 	// Timing: four boundaries of one clock, so the phases sum to the total.
 	ended := now()
 	metrics.WallMS = ended.Sub(started).Milliseconds()
@@ -674,41 +719,14 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	}
 	rec.add(Event{Event: "end"})
 
-	dir, err := os.MkdirTemp("", "chimera-capsule-")
-	if err != nil {
-		return nil, fmt.Errorf("cannot create capsule directory")
-	}
-	defer func() {
-		if err != nil {
-			os.RemoveAll(dir)
-		}
-	}()
-	var transcript bytes.Buffer
-	enc := json.NewEncoder(&transcript)
-	enc.SetEscapeHTML(false)
-	for _, e := range rec.events {
-		enc.Encode(e)
-	}
-	vjson, _ := json.MarshalIndent(verdicts, "", "  ")
 	mjson, _ := json.MarshalIndent(metrics, "", "  ")
-	members := map[string][]byte{
-		capsule.MemberTranscript: capsule.Zstd(transcript.Bytes()),
-		capsule.MemberDiff:       diff,
-		capsule.MemberVerdicts:   append(vjson, '\n'),
-		capsule.MemberMetrics:    append(mjson, '\n'),
-		"proof/harness.log":      hres.Output,
-		"proof/verifier.log":     vres.Output,
+	if err = sealer.Append(capsule.MemberTranscript, capsule.Zstd(encode(rec.events[body:]))); err != nil {
+		return nil, err
 	}
-	for name, data := range members {
-		p := filepath.Join(dir, filepath.FromSlash(name))
-		if err = os.MkdirAll(filepath.Dir(p), 0o755); err == nil {
-			err = os.WriteFile(p, data, 0o644)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("cannot write capsule member %s", name)
-		}
+	if err = sealer.Write(capsule.MemberMetrics, append(mjson, '\n')); err != nil {
+		return nil, err
 	}
-	addr, err := capsule.Pack(dir, capsule.Meta{
+	addr, err := sealer.Seal(capsule.Meta{
 		Intent: spec.Intent, Checkpoint: checkpoint, Repo: spec.Repo, BaseSHA: spec.BaseSHA, Lane: spec.Lane,
 		StartedAt: started, EndedAt: ended, Tags: spec.Tags,
 	})

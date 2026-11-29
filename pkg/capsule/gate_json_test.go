@@ -101,3 +101,41 @@ func TestM3_2_GateReadsStructuredToolOutputRecursively(t *testing.T) {
 		}
 	}
 }
+
+// A Sealer seals what Pack seals: the same members, written ahead and one of
+// them extended in place, give the same capsule.json and address.
+func TestM3_2_SealerEqualsPack(t *testing.T) {
+	meta := Meta{Intent: "folio:" + strings.Repeat("9", 64), Checkpoint: "ckpt_01HF7YAT02R6VD6GGABK0CNJ1E", Repo: "acme/widget", Tags: []string{"k:1"}}
+	sealed := t.TempDir()
+	s := NewSealer(sealed)
+	head, tail := Zstd([]byte(`{"seq":1,"event":"start"}`+"\n")), Zstd([]byte(`{"seq":2,"event":"end"}`+"\n"))
+	for _, err := range []error{s.Write(MemberTranscript, head), s.Write("proof/harness.log", []byte("fixed\n")), s.Append(MemberTranscript, tail), s.Write(MemberMetrics, []byte("{}\n"))} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	addr, err := s.Seal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed := t.TempDir()
+	for name, data := range map[string][]byte{MemberTranscript: append(append([]byte{}, head...), tail...), "proof/harness.log": []byte("fixed\n"), MemberMetrics: []byte("{}\n")} {
+		p := filepath.Join(packed, filepath.FromSlash(name))
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, data, 0o644)
+	}
+	want, err := Pack(packed, meta)
+	if err != nil || addr != want {
+		t.Fatalf("sealer %s, pack %s (%v)", addr, want, err)
+	}
+	l, err := Load(sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, err := Unzstd(l.Members[MemberTranscript]); err != nil || string(text) != `{"seq":1,"event":"start"}`+"\n"+`{"seq":2,"event":"end"}`+"\n" {
+		t.Fatalf("two frames read as %q (%v)", text, err)
+	}
+	if err := s.Write("../escape", nil); err == nil {
+		t.Fatal("a member path outside the capsule was accepted")
+	}
+}

@@ -2,7 +2,11 @@ package lane
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -365,5 +369,131 @@ func TestM3_2_GateRefusedTraceNeverReachesTheBenchReport(t *testing.T) {
 	page, _ = RenderPage(rep)
 	if strings.Contains(string(page), "canary-output") {
 		t.Fatal("RenderPage renders a transcript with no Capsule behind it")
+	}
+}
+
+// probe wraps a Runner and notes, on the real clock, when the harness exited,
+// when the lane began fetching its trace (made slow, like a remote sandbox's
+// transfer), and when teardown began.
+type probe struct {
+	Runner
+	harness                   string // argv[0] of the harness
+	exited, fetched, tornDown time.Time
+	fetchDelay                time.Duration
+}
+
+type probeWS struct {
+	Workspace
+	p *probe
+}
+
+func (p *probe) Provision(ctx context.Context, repoDir, baseSHA string) (Workspace, error) {
+	ws, err := p.Runner.Provision(ctx, repoDir, baseSHA)
+	if err != nil {
+		return nil, err
+	}
+	return &probeWS{ws, p}, nil
+}
+
+func (w *probeWS) Exec(ctx context.Context, argv, env []string, timeout time.Duration) ExecResult {
+	res := w.Workspace.Exec(ctx, argv, env, timeout)
+	if len(argv) > 0 && argv[0] == w.p.harness && w.p.exited.IsZero() {
+		w.p.exited = time.Now()
+	}
+	return res
+}
+
+func (w *probeWS) Read(ctx context.Context, name string) ([]byte, error) {
+	if name == TraceFile && w.p.fetched.IsZero() {
+		w.p.fetched = time.Now()
+		time.Sleep(w.p.fetchDelay)
+	}
+	return w.Workspace.Read(ctx, name)
+}
+
+func (w *probeWS) Teardown(ctx context.Context) error {
+	w.p.tornDown = time.Now()
+	return w.Workspace.Teardown(ctx)
+}
+
+// The phase boundaries are where §2.7 puts them, on a trace large enough
+// for a misplaced boundary to show: execute_ms stops the moment the harness
+// exits, before its trace is fetched or parsed; collect_ms runs until the
+// transcript is serialized, every member written and hashed, and the Capsule
+// sealed, leaving after the clock only the timing records themselves.
+func TestM3_2_PhaseBoundariesHoldOnALargeTrace(t *testing.T) {
+	dir, base := fixture(t)
+	// 2000 records of 16 KiB each: a 32 MiB trace, every record at the bound.
+	harness := Command{Timeout: time.Minute, Argv: []string{"awk", `BEGIN {
+		s = sprintf("%16380s", ""); gsub(/ /, "x", s)
+		for (i = 0; i < 2000; i++) printf "{\"kind\":\"note\",\"text\":\"%04d %s\"}\n", i, s > ENVIRON["CHIMERA_TRACE_FILE"]
+	}`}}
+	var clock []time.Time
+	now := func() time.Time { t := time.Now(); clock = append(clock, t); return t }
+	p := &probe{Runner: Local{}, harness: "awk", fetchDelay: 200 * time.Millisecond}
+	c := cell(dir, base, "large", harness)
+	res, err := Execute(context.Background(), p, Spec{Intent: c.Fixture.Intent, Repo: c.Fixture.Repo, RepoDir: dir, BaseSHA: base,
+		Lane: c.Lane, Brief: c.Fixture.Brief, Harness: harness, Verifier: verifier, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(res.Dir)
+	if len(clock) != 5 {
+		t.Fatalf("the lane read the clock %d times, want 5 boundaries", len(clock))
+	}
+	started, booted, executed, verified, ended := clock[0], clock[1], clock[2], clock[3], clock[4]
+	tm := res.Metrics.Timing
+	if tm.ExecuteMS != executed.Sub(booted).Milliseconds() || tm.VerifyMS != verified.Sub(executed).Milliseconds() ||
+		tm.BootMS+tm.ExecuteMS+tm.VerifyMS+tm.CollectMS != tm.TotalMS || tm.TotalMS != ended.Sub(started).Milliseconds() {
+		t.Fatalf("phases do not follow the boundaries: %+v", *tm)
+	}
+	// execute: stopped after the harness exited and before its trace was fetched.
+	if executed.Before(p.exited) || executed.After(p.fetched) {
+		t.Fatalf("execute ends at %v; harness exited at %v, trace fetched at %v", executed, p.exited, p.fetched)
+	}
+	if tm.ExecuteMS >= p.fetchDelay.Milliseconds() {
+		t.Fatalf("execute_ms %d is charged the trace fetch (%v)", tm.ExecuteMS, p.fetchDelay)
+	}
+	// collect: what is left after the clock stops is the timing alone — not
+	// the serialization, compression, and hashing of a 32 MiB transcript.
+	t.Logf("untimed tail %v, collect_ms %d, execute_ms %d", p.tornDown.Sub(ended), tm.CollectMS, tm.ExecuteMS)
+	if tail := p.tornDown.Sub(ended); tail > 15*time.Millisecond {
+		t.Fatalf("%v of work after the clock stopped (collect_ms %d)", tail, tm.CollectMS)
+	}
+	// The sealed Capsule is whole: every member hashes to its manifest entry,
+	// and the transcript (two zstd frames) holds every record, phases last.
+	l, err := capsule.Load(res.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range l.Manifest.Members {
+		data, err := os.ReadFile(filepath.Join(res.Dir, filepath.FromSlash(m.Path)))
+		sum := sha256.Sum256(data)
+		if err != nil || hex.EncodeToString(sum[:]) != m.SHA256 || int64(len(data)) != m.Size {
+			t.Fatalf("member %s does not match its manifest entry", m.Path)
+		}
+	}
+	again, err := capsule.Pack(res.Dir, capsule.Meta{Intent: l.Manifest.Intent, Checkpoint: l.Manifest.Checkpoint, Repo: l.Manifest.Repo,
+		BaseSHA: l.Manifest.BaseSHA, Lane: l.Manifest.Lane, StartedAt: started, EndedAt: ended, Tags: l.Manifest.Tags})
+	if err != nil || again != res.Address {
+		t.Fatalf("Pack over the sealed directory gives %s, the lane sealed %s (%v)", again, res.Address, err)
+	}
+	raw, _ := capsule.Unzstd(l.Members[capsule.MemberTranscript])
+	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	notes, phases := 0, 0
+	for i, line := range lines {
+		var e Event
+		if err := json.Unmarshal([]byte(line), &e); err != nil || e.Seq != i+1 {
+			t.Fatalf("line %d: %v seq %d", i+1, err, e.Seq)
+		}
+		switch {
+		case e.Event == "note" && e.Step == "harness":
+			notes++
+		case e.Event == "phase":
+			phases++
+		}
+	}
+	if notes != 2000 || phases != len(capsule.Phases) || !strings.Contains(lines[len(lines)-1], `"event":"end"`) {
+		t.Fatalf("%d harness records, %d phase records, last %s", notes, phases, lines[len(lines)-1][:40])
 	}
 }

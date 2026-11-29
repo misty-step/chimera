@@ -243,15 +243,17 @@ two Trail verbs that read it. Nothing about a run lives anywhere a Capsule does 
   |--------------|--------------------------------------------------------------------------------|
   | `queued_ms`  | the work was requested → the lane began provisioning                           |
   | `boot_ms`    | provisioning the sandbox → the harness is about to start                       |
-  | `execute_ms` | the harness                                                                    |
-  | `verify_ms`  | the verifier, and reading its verdicts                                         |
-  | `collect_ms` | the diff, the Ring-0 check, usage → the Capsule is sealed                      |
+  | `execute_ms` | the harness, from its start to the moment its process exits                    |
+  | `verify_ms`  | fetching the harness's trace, the verifier, and reading its verdicts and trace |
+  | `collect_ms` | the diff, the Ring-0 check, usage, the transcript, every member → sealed       |
   | `total_ms`   | the sum; `wall_ms` is `total_ms − queued_ms`                                   |
 
   "Requested" is when the command was given: for `run`, the invocation; for a lane of a Bench, when the Bench
   was accepted (lanes run in order, so later lanes wait); for a landing, when the lander started; over HTTP,
-  when the request arrived (a write waits its turn). Sandbox teardown happens after the Capsule is sealed and
-  is not in it.
+  when the request arrived (a write waits its turn). The clock stops once the transcript is serialized and
+  every member written and hashed; only the timing itself — the phase records and `metrics.json`, a few hundred
+  bytes that cannot hold their own duration — is appended after it (a second zstd frame of the transcript) as
+  the Capsule is sealed. Sandbox teardown happens after the Capsule is sealed and is not in it.
 - **Scope and anomaly.** `metrics.json` also carries `scope: {files, lines}`: the files the lane's diff touches
   and the lines it adds or deletes. A lane's **budget** is `timing.budget` of wall time before any change plus
   `timing.per_line` for every changed line (defaults `5m` and `6s`). `timing.budget_ms` records the budget the
@@ -265,7 +267,10 @@ two Trail verbs that read it. Nothing about a run lives anywhere a Capsule does 
   `[screened: <rule-ids>]` and counted in `screened`, and so is a matching line of a verdict or a claim in
   `entries`. `trail show` applies the same screen to the records and verdicts it prints, and `trail search`
   does not echo back a query or repository name that is itself secret-shaped. Screening reads text as it
-  reads, not as JSON encodes it. The Capsule stays immutable; the index and the output hold rule IDs, never
+  reads, not as JSON encodes it — and a field that is itself JSON (a tool's structured input or output) is
+  opened and read as decoded at every depth, at push and in the Ledger alike. A Bench keeps what a lane said
+  only once its Capsule is stored: a lane the gate refused shows in the report, HTML or JSON, as missing proof
+  with its reason and nothing more. The Capsule stays immutable; the index and the output hold rule IDs, never
   values.
 - **Search on demand.** `chimera trail search [text] [--query text] [--kind k] [--slow-over d] [--phase p]
   [--anomalous] [--repo r] [--limit n]` reads the index only — no Capsule is fetched. Every word of the text
@@ -466,26 +471,28 @@ never touches paths outside the fence.
   and the inbox lists it; half an `inlet` block refuses to start.
 
 **[M3-2] Trace capture and wall-clock timing.** Every lane records the trace and the timing of §2.7 in its
-Capsule; `run --json` and each Bench lane report `timing` and `scope`. Tests (`TestM3_2_*`): with a scripted
-clock the five phases are exact, sum to `total_ms`, and the budget and anomaly flag follow from the scope; a
-lane within budget is not an anomaly; the prompt, the harness's reported prompt, tool calls (string and
-structured), decision, and artifact, the sealed artifacts with hashes, and one record per phase are in the
-transcript in order; verifier records follow harness records, and none is lost whether the file was appended
-to, left without a trailing newline, or rewritten; a verify-only lane records no prompt; malformed lines,
-unknown kinds, oversized fields, and records past the bound are said; a later lane of a Bench, and an HTTP
-write that waited its turn, are charged the wait as `queued_ms`; a secret in the trace file blocks the Capsule
-with nothing stored, including one that JSON escapes.
+Capsule; `run --json` and each Bench lane report `timing` and `scope`. Tests (`TestM3_2_*`): with a scripted clock
+the five phases are exact, sum to `total_ms`, and the budget and anomaly flag follow from the scope; on a trace at
+its bound, `execute_ms` ends before the trace is fetched and `collect_ms` after the transcript is serialized and
+every member written; a lane within budget is not an anomaly; the prompt, the harness's reported prompt, tool
+calls (string and structured), decision, and artifact, the sealed artifacts with hashes, and one record per phase
+are in the transcript in order; verifier records follow harness records, and none is lost whether the file was
+appended to, left without a trailing newline, or rewritten; a verify-only lane records no prompt; malformed lines,
+unknown kinds, oversized fields, and records past the bound are said; a later lane of a Bench, and an HTTP write
+that waited its turn, are charged the wait as `queued_ms`; a secret in the trace file blocks the Capsule with
+nothing stored, including one that JSON escapes, at any depth of a tool's structured output; and a lane the gate
+refused leaves nothing it said in the Bench report, HTML or JSON.
 
 **[M3-3] Trace search.** The Ledger (schema 2) adds `traces(capsule, repo, intent, checkpoint, started_at,
 ended_at, model, harness, runner, tags, verdicts, pass, timed, queued_ms, boot_ms, execute_ms, verify_ms,
-collect_ms, total_ms, budget_ms, anomaly, dominant, files, lines, records, screened)` and an FTS5 table over
-trace record text; a database of an older schema asks for `ledger rebuild`. `chimera trail search` and
-`chimera trail show` per §2.7. Tests (`TestM3_3_*`): search by text, kind, repository, phase bound, and
-anomaly, alone and combined, with the documented order and bounds; a Capsule sealed before timing existed is
-found by total and never by phase; incremental `index` and `rebuild` give the same dump with traces in it; a
-secret in a Capsule already in the store — in a trace record or a verdict, verbatim or behind JSON escapes —
-is absent from the index, the dump, `ledger query`, every search answer, and `trail show`, which hold the rule
-ID instead; a secret-shaped query, repository name, or address is not echoed back; end to end, a slow run is
+collect_ms, total_ms, budget_ms, anomaly, dominant, files, lines, records, screened)` and an FTS5 table over trace
+record text; a database of an older schema asks for `ledger rebuild`. `chimera trail search` and `chimera trail
+show` per §2.7. Tests (`TestM3_3_*`): search by text, kind, repository, phase bound, and anomaly, alone and
+combined, with the documented order and bounds; a Capsule sealed before timing existed is found by total and never
+by phase; incremental `index` and `rebuild` give the same dump with traces in it; a secret in a Capsule already in
+the store — in a trace record or a verdict, verbatim or behind JSON escapes, at any depth of structured tool
+output — is absent from the index, the dump, `ledger query`, every search answer, and `trail show`, which hold the
+rule ID instead; a secret-shaped query, repository name, or address is not echoed back; end to end, a slow run is
 found by `--slow-over` and `--anomalous`, and a fast one is not found by `--slow-over`.
 
 ---
