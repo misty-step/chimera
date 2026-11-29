@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -195,7 +196,14 @@ func TestM3_1_AnUnconfiguredInletRefusesToStart(t *testing.T) {
 		"inlet:\n  repo: acme/widget\n",
 		"inlet:\n  daily_cap: 5\n",
 	} {
-		s := run(t, repo, nil, "serve", "--addr", "127.0.0.1:0", "--config", writeConfig(t, body))
+		// Bounded: a server that wrongly starts is stopped and fails the
+		// test instead of holding it open.
+		bounded, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		var out, errb bytes.Buffer
+		code := Run(bounded, Invocation{Args: []string{"serve", "--addr", "127.0.0.1:0", "--config", writeConfig(t, body)}, Dir: repo,
+			Stdout: &out, Stderr: &errb, Env: func(k string) string { return map[string]string{"HOME": t.TempDir()}[k] }})
+		cancel()
+		s := result{code, out.String(), errb.String()}
 		if s.code != ExitUsage || !strings.Contains(s.stderr, "serve: inlet: inlet.") || !strings.Contains(s.stderr, ": not configured") || strings.Contains(s.stderr, "listening") {
 			t.Fatalf("%q: %+v", body, s)
 		}
