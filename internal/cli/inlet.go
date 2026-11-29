@@ -19,11 +19,14 @@ import (
 )
 
 var (
-	flagText     = flagSpec{Long: "text", Arg: "text", Help: "what should be different"}
-	flagURL      = flagSpec{Long: "url", Arg: "url", Help: "page the nit is about"}
-	flagSelector = flagSpec{Long: "selector", Arg: "css", Help: "element the nit is about"}
-	flagDay      = flagSpec{Long: "day", Arg: "YYYY-MM-DD", Help: "only entries received on this UTC day"}
-	flagInbox    = flagSpec{Long: "limit", Arg: "n", Help: "most entries to print, newest first (default 20)"}
+	flagText      = flagSpec{Long: "text", Arg: "text", Help: "what should be different"}
+	flagURL       = flagSpec{Long: "url", Arg: "url", Help: "page the nit is about"}
+	flagSelector  = flagSpec{Long: "selector", Arg: "css", Help: "element the nit is about"}
+	flagViewportW = flagSpec{Long: "viewport-w", Arg: "px", Help: "viewport width in CSS pixels (payload viewport.w)"}
+	flagViewportH = flagSpec{Long: "viewport-h", Arg: "px", Help: "viewport height in CSS pixels (payload viewport.h)"}
+	flagDPR       = flagSpec{Long: "dpr", Arg: "ratio", Help: "device pixel ratio (payload viewport.dpr)"}
+	flagDay       = flagSpec{Long: "day", Arg: "YYYY-MM-DD", Help: "only entries received on this UTC day"}
+	flagInbox     = flagSpec{Long: "limit", Arg: "n", Help: "most entries to print, newest first (default 20)"}
 )
 
 // inletConfigured reports whether chimera.yaml has an inlet block at all.
@@ -97,6 +100,11 @@ func runInletNit(c *ctx) error {
 	if strings.TrimSpace(nit.Text) == "" {
 		return usageErr("--text", "is required", "nothing was sent")
 	}
+	vp, err := viewportFlags(c.flags)
+	if err != nil {
+		return err
+	}
+	nit.Viewport = vp
 	cfg, err := c.loadConfig()
 	if err != nil {
 		return err
@@ -261,4 +269,34 @@ func runInletInbox(c *ctx) error {
 		c.info("inlet inbox: %d of %d entries shown; raise --limit for more", len(res.Entries), res.Total)
 	}
 	return nil
+}
+
+// viewportFlags reads --viewport-w, --viewport-h, and --dpr into the
+// viewport <chimera-nit> would have captured; an absent flag is 0, as an
+// HTTP payload without the field is. A value out of the Inlet's range is a
+// usage error, and the message never repeats it.
+func viewportFlags(flags map[string]string) (inlet.Viewport, error) {
+	var vp inlet.Viewport
+	for _, f := range []struct {
+		name string
+		dst  *int
+	}{{"viewport-w", &vp.W}, {"viewport-h", &vp.H}} {
+		raw, ok := flags[f.name]
+		if !ok {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || n < 0 || n > inlet.MaxViewport {
+			return vp, usageErr("--"+f.name, fmt.Sprintf("must be a whole number of pixels from 0 to %d", inlet.MaxViewport), "nothing was sent")
+		}
+		*f.dst = n
+	}
+	if raw, ok := flags["dpr"]; ok {
+		d, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+		if err != nil || d < 0 || d > inlet.MaxDPR || d != d {
+			return vp, usageErr("--dpr", fmt.Sprintf("must be a ratio from 0 to %d", inlet.MaxDPR), "nothing was sent")
+		}
+		vp.DPR = d
+	}
+	return vp, nil
 }

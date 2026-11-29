@@ -211,6 +211,9 @@ One endpoint, `POST /v1/inlet/nit`, and one web component, `<chimera-nit>`.
 - The element is one client of the endpoint, not the only one. `chimera serve` mounts the endpoint when the
   `inlet` block is configured (and refuses to start on half of one). `chimera inlet nit --text …` sends one nit
   through the same handler in process: an owner by the edge token in `CHIMERA_INLET_TOKEN`, anyone else to triage.
+  Its flags are the payload's fields — `--url`, `--selector`, `--viewport-w`, `--viewport-h`, `--dpr` — so a nit
+  says the same from a terminal as from the element, and `GET /v1` lists its route, `POST /v1/inlet/nit`, with
+  the body it takes (`chimera.nit/v1`).
   `chimera inlet inbox` reads the triage inbox, newest first; it prints bodies as received and acts on none.
 
 ### 2.7 Trace — what every run did, and where its time went

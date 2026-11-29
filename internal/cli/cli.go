@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"chimera/pkg/config"
+	"chimera/pkg/inlet"
 )
 
 // Exit codes. No others are ever returned.
@@ -76,6 +77,10 @@ type command struct {
 	Reads bool
 	// Local marks a command that is not an endpoint of 'chimera serve'.
 	Local bool
+	// Endpoint is the route a Local command reaches over HTTP through a
+	// handler of its own rather than the command router — 'inlet nit' is the
+	// Inlet, POST /v1/inlet/nit — advertised in GET /v1 like every route.
+	Endpoint *routeJSON
 }
 
 func (c *command) name() string { return strings.Join(c.Path, " ") }
@@ -378,8 +383,9 @@ var commands = []*command{
 			"until the debounce window has passed). Otherwise it is appended to the",
 			"triage inbox. A refused nit exits 1; a malformed one exits 2.",
 		},
-		Flags: []flagSpec{flagText, flagURL, flagSelector, flagJSON},
-		Run:   runInletNit,
+		Flags:    []flagSpec{flagText, flagURL, flagSelector, flagViewportW, flagViewportH, flagDPR, flagJSON},
+		Endpoint: &routeJSON{Route: inlet.Path, Methods: []string{"POST"}, Body: inlet.NitSchema},
+		Run:      runInletNit,
 	},
 	{
 		Path: []string{"inlet", "inbox"}, Summary: "read the triage inbox, newest first", Reads: true,

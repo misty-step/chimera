@@ -40,6 +40,8 @@ const (
 	MaxText     = 4000
 	MaxSelector = 1024
 	MaxURL      = 2048
+	MaxViewport = 100000 // CSS pixels, either side
+	MaxDPR      = 16
 )
 
 // Validate checks an owner nit. The message never repeats the input.
@@ -51,7 +53,7 @@ func (n Nit) Validate() error {
 		return fmt.Errorf("text must be 1 to %d characters", MaxText)
 	case len(n.Selector) > MaxSelector || !utf8.ValidString(n.Selector):
 		return fmt.Errorf("selector must be at most %d bytes", MaxSelector)
-	case n.Viewport.W < 0 || n.Viewport.H < 0 || n.Viewport.W > 100000 || n.Viewport.H > 100000 || n.Viewport.DPR < 0 || n.Viewport.DPR > 16:
+	case n.Viewport.W < 0 || n.Viewport.H < 0 || n.Viewport.W > MaxViewport || n.Viewport.H > MaxViewport || n.Viewport.DPR < 0 || n.Viewport.DPR > MaxDPR:
 		return fmt.Errorf("viewport out of range")
 	case len(n.URL) > MaxURL:
 		return fmt.Errorf("url too long")

@@ -189,3 +189,91 @@ func TestM3_1_AnUnconfiguredInletRefusesToStart(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 }
+
+// Parity for the Inlet: GET /v1 advertises POST /v1/inlet/nit, and the
+// command line can say everything the HTTP payload and <chimera-nit> say —
+// the viewport included — so a nit sent either way is stored the same.
+func TestM3_1_InletNitAdvertisedAndViewportMatchesHTTP(t *testing.T) {
+	repo, cfg, _ := inletFixture(t)
+	c := func(args ...string) result { return run(t, repo, nil, append(args, "--config", cfg)...) }
+	srv := testServer(t, repo, cfg, nil, func(s *apiServer) {
+		ctxCmd := &ctx{Context: context.Background(), inv: s.inv, flags: map[string]string{"config": cfg}}
+		loaded, err := ctxCmd.loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler, err := ctxCmd.openInlet(loaded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(handler.Close)
+		s.inlet = handler
+	})
+
+	// Discovery: the route, its method, and the body it takes.
+	var catalog helpJSON
+	if r := call(t, "GET", srv.URL+"/v1", "", nil); r.status != 200 || json.Unmarshal([]byte(r.body), &catalog) != nil {
+		t.Fatalf("%+v", r)
+	}
+	var nitCmd *commandJSON
+	for i := range catalog.Commands {
+		if catalog.Commands[i].Command == "inlet nit" {
+			nitCmd = &catalog.Commands[i]
+		}
+	}
+	if nitCmd == nil || nitCmd.HTTP == nil || nitCmd.HTTP.Route != inlet.Path || strings.Join(nitCmd.HTTP.Methods, ",") != "POST" || nitCmd.HTTP.Body != inlet.NitSchema {
+		t.Fatalf("GET /v1 does not advertise the Inlet: %+v", nitCmd)
+	}
+	flags := map[string]bool{}
+	for _, f := range nitCmd.Flags {
+		flags[f.Flag] = true
+	}
+	for _, want := range []string{"--text", "--url", "--selector", "--viewport-w", "--viewport-h", "--dpr"} {
+		if !flags[want] {
+			t.Errorf("inlet nit lacks %s", want)
+		}
+	}
+
+	// The same nit, once over HTTP as <chimera-nit> posts it, once from the
+	// command line: the inbox holds the same payload twice.
+	payload := `{"schema":"chimera.nit/v1","url":"https://app.example.com/cart","selector":"#total","viewport":{"w":1440,"h":900,"dpr":2},"text":"Total should use tabular figures."}`
+	if posted := call(t, "POST", srv.URL+inlet.Path, payload, nil); posted.status != http.StatusAccepted {
+		t.Fatalf("%+v", posted)
+	}
+	r := c("inlet", "nit", "--text", "Total should use tabular figures.", "--url", "https://app.example.com/cart", "--selector", "#total",
+		"--viewport-w", "1440", "--viewport-h", "900", "--dpr", "2", "--json")
+	if res := decodeJSON[inlet.Response](t, r); r.code != ExitOK || res.Status != inlet.StatusTriage {
+		t.Fatalf("%+v", r)
+	}
+	inbox := decodeJSON[inboxResult](t, c("inlet", "inbox", "--json"))
+	if inbox.Total != 2 {
+		t.Fatalf("%+v", inbox)
+	}
+	var fromCLI, fromHTTP inlet.Nit
+	if json.Unmarshal(inbox.Entries[0].Nit, &fromCLI) != nil || json.Unmarshal(inbox.Entries[1].Nit, &fromHTTP) != nil {
+		t.Fatalf("%+v", inbox)
+	}
+	if fromCLI != fromHTTP || fromCLI.Viewport != (inlet.Viewport{W: 1440, H: 900, DPR: 2}) {
+		t.Fatalf("command line %+v, HTTP %+v", fromCLI, fromHTTP)
+	}
+	// A fractional ratio, as a phone reports it.
+	r = c("inlet", "nit", "--text", "tap target too small", "--url", "https://app.example.com/", "--viewport-w", "390", "--viewport-h", "844", "--dpr", "2.625", "--json")
+	if r.code != ExitOK {
+		t.Fatalf("%+v", r)
+	}
+	var phone inlet.Nit
+	if latest := decodeJSON[inboxResult](t, c("inlet", "inbox", "--limit", "1", "--json")); json.Unmarshal(latest.Entries[0].Nit, &phone) != nil || phone.Viewport != (inlet.Viewport{W: 390, H: 844, DPR: 2.625}) {
+		t.Fatalf("%+v", phone)
+	}
+
+	// A viewport out of range is a usage error; nothing is sent.
+	for _, bad := range [][]string{{"--viewport-w", "-1"}, {"--viewport-h", "wide"}, {"--viewport-w", "100001"}, {"--dpr", "17"}, {"--dpr", "NaN"}, {"--dpr", "-0.5"}} {
+		r := c(append([]string{"inlet", "nit", "--text", "x", "--url", "https://app.example.com/"}, bad...)...)
+		if r.code != ExitUsage || r.stdout != "" || !strings.Contains(r.stderr, bad[0]) || !strings.Contains(r.stderr, "nothing was sent") {
+			t.Errorf("%v: %+v", bad, r)
+		}
+	}
+	if after := decodeJSON[inboxResult](t, c("inlet", "inbox", "--json")); after.Total != 3 {
+		t.Fatalf("a refused nit was stored: %d entries", after.Total)
+	}
+}

@@ -163,6 +163,11 @@ func TestM3_1_HelpJSONIsTheCommandTable(t *testing.T) {
 			t.Errorf("%s: %+v", c.name(), got)
 		}
 		switch {
+		case c.name() == "inlet nit":
+			// Answered by the Inlet's own handler, advertised all the same.
+			if got.HTTP == nil || got.HTTP.Route != "/v1/inlet/nit" || strings.Join(got.HTTP.Methods, ",") != "POST" || got.HTTP.Body != "chimera.nit/v1" {
+				t.Errorf("%s: http = %+v", c.name(), got.HTTP)
+			}
 		case c.Local && got.HTTP != nil, !c.Local && got.HTTP == nil:
 			t.Errorf("%s: http = %+v", c.name(), got.HTTP)
 		case !c.Local && (got.HTTP.Route != "/v1/"+strings.Join(c.Path, "/") || (len(got.HTTP.Methods) == 2) != c.Reads):

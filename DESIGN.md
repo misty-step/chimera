@@ -90,6 +90,9 @@ POST /v1/inlet/nit          the Inlet (PRODUCT.md §2.6), when the inlet block i
   on. `--config` and `--help` are not a caller's to set: the config is the server's, the help is `GET /v1`.
   Positionals are passed after `--`, so none can be read as a flag.
 - **The answer is the command's `--json`**, byte for byte. Errors are `chimera.error/v1`.
+- **Every route is in `GET /v1`.** Each row's `http` is its route and methods; `inlet nit` carries the Inlet's,
+  `POST /v1/inlet/nit`, with `"body":"chimera.nit/v1"` because that endpoint takes the element's payload, not
+  the command line. Only `serve` has `"http":null`.
 - **The exit code is the status**, and the `X-Chimera-Exit` header:
 
   | Exit | Status | Meaning                                          |

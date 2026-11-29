@@ -165,6 +165,9 @@ type commandJSON struct {
 type routeJSON struct {
 	Route   string   `json:"route"`
 	Methods []string `json:"methods"`
+	// Body names the request schema when it is not the command line
+	// ({"args","flags"}): the Inlet takes chimera.nit/v1, as <chimera-nit> posts.
+	Body string `json:"body,omitempty"`
 }
 
 type flagDoc struct {
@@ -201,11 +204,15 @@ func helpData(filter func(*command) bool) helpJSON {
 		if cj.Detail == nil {
 			cj.Detail = []string{}
 		}
-		if !c.Local {
+		switch {
+		case !c.Local:
 			cj.HTTP = &routeJSON{Route: route(c), Methods: []string{"POST"}}
 			if c.Reads {
 				cj.HTTP.Methods = []string{"GET", "POST"}
 			}
+		case c.Endpoint != nil:
+			e := *c.Endpoint
+			cj.HTTP = &e
 		}
 		h.Commands = append(h.Commands, cj)
 	}
