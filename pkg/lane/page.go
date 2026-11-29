@@ -361,7 +361,13 @@ func RenderPage(rep *Report) ([]byte, error) {
 			}
 			pl.Summary = strings.Join(nonEmptyStrings(orStr(abbrevID(l.Capsule), "no capsule"), "lane "+dash(c.Lane.Runner), c.Lane.Model, c.Lane.Harness,
 				prefixed("effort ", c.Lane.Effort), prefixed("context ", c.Lane.ContextPolicy)), " · ")
+			// Only a stored Capsule's transcript is rendered: a lane without
+			// one (the secret gate refused it, or the push failed) shows the
+			// reason it has no proof and nothing it said.
 			events := l.Transcript
+			if l.Capsule == "" {
+				events = nil
+			}
 			if len(events) > maxPageLines {
 				pl.Skipped = len(events) - maxPageLines
 				events = events[pl.Skipped:]
@@ -385,7 +391,11 @@ func RenderPage(rep *Report) ([]byte, error) {
 			if class > d.Risk {
 				d.Risk = class
 			}
-			for vi, v := range l.Verdicts {
+			verdicts := l.Verdicts
+			if l.Capsule == "" {
+				verdicts = nil
+			}
+			for vi, v := range verdicts {
 				k := crit{v.ID, v.Criterion}
 				if _, seen := met[k]; !seen {
 					order = append(order, k)

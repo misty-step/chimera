@@ -1,7 +1,7 @@
 # Chimera — DESIGN
 
-> Active Folio, part 2 of 2. How Chimera looks and behaves at its two human surfaces: the command line and the
-> static HTML reports (Trail, Bench). `PRODUCT.md` says what; this file says how it feels.
+> Active Folio, part 2 of 2. How Chimera looks and behaves at its surfaces: the command line, the HTTP API that
+> mirrors it, and the static HTML reports (Trail, Bench). `PRODUCT.md` says what; this file says how it feels.
 > The reference rendering lives in `folio/assets/trail-reference/`.
 
 ---
@@ -15,10 +15,12 @@ exists so that output can be piped, diffed, and trusted.
 
 ```text
 chimera <noun> <verb> [args] [--flags]      # chimera capsule push ./out
-chimera <verb> [args]                       # top-level verbs only: run, bench, why, preflight, trail, version
+chimera <verb> [args]                       # top-level verbs only: run, bench, why, preflight, trail, version, serve
 ```
 
-- Nouns: `capsule`, `ledger`, `lane`, `land`, `lint`, `ring0`. Verbs are imperative and short.
+- Nouns: `capsule`, `ledger`, `lane`, `land`, `lint`, `ring0`, `inlet`, `trail`. Verbs are imperative and short.
+- `trail` is both. `chimera trail <base>..<head>` reviews a range; `chimera trail search` and `chimera trail
+  show` read the traces behind it. A range always contains `..`, so the two cannot be confused.
 - Flags are long-form GNU style (`--intent`, `--json`); the only short flags are `-K`, `-h`, `-q`.
 - Positional arguments are things (paths, refs, addresses); flags are modifiers. A command never takes more than
   two positionals.
@@ -27,9 +29,13 @@ chimera <verb> [args]                       # top-level verbs only: run, bench, 
 ### 1.2 Streams and formats
 
 - **stdout is data. stderr is everything else.** Progress, warnings, and hints never touch stdout.
-- **`--json` on every read command** (`get`, `why`, `query`, `preflight`, `status`, `bench`, `trail --check`,
-  `lint`, `version`). JSON output is one object (or JSONL for streams), with a `schema` field such as
-  `"chimera.why/v1"`. Fields are only added within a schema version, never renamed or removed.
+- **`--json` on every command**, reads and writes alike; `serve`, which answers over HTTP instead, is the one
+  exception. JSON output is one object (or JSONL for streams, such as `ledger dump`), with a `schema` field such
+  as `"chimera.why/v1"`. Fields are only added within a schema version, never renamed or removed. A command
+  that writes one thing prints the bare value without the flag (an address, a commit) and an object with it.
+- **`--help --json`** emits the command table as `chimera.help/v1`: for every command its path, usage, summary,
+  arguments, flags, whether it `reads` (writes nothing, whatever its flags), and its HTTP route. It is the table
+  that parses arguments and prints `--help`; an agent reads the grammar instead of scraping it.
 - Human output is aligned plain text. Tables use two-space gutters, no box-drawing, header row in caps.
 - Ordering is deterministic: by key, then by path, then by time. Same inputs, same bytes.
 - Times are RFC 3339 UTC (`2026-11-26T19:04:11Z`). Durations are integer milliseconds in JSON, `1.42s` / `3m07s`
@@ -65,6 +71,51 @@ chimera: capsule push: member transcript.jsonl.zst: secret gate: 2 findings (rul
   on stdout and the human line on stderr.
 - **Zero secret values in stdout or stderr, ever.** Findings name the file, line, column, and rule. Credentials
   in config or env are never echoed, even in `--debug`; they print as `<set>` or `<unset>`.
+
+### 1.6 HTTP
+
+`chimera serve` is the command line behind a port. It adds no behavior and no vocabulary.
+
+```text
+POST /v1/<noun>/<verb>      {"args":["…"],"flags":{"query":"timeout","anomalous":true,"limit":5}}
+POST /v1/<verb>             the same, for top-level verbs
+GET  /v1/<noun>/<verb>?query=timeout&anomalous=true&arg=…     only for commands that write nothing
+GET  /v1                    the command table, chimera.help/v1
+GET  /healthz               status and the running release, chimera.health/v1
+POST /v1/inlet/nit          the Inlet (PRODUCT.md §2.6), when the inlet block is configured
+```
+
+- **The body is the command line.** `args` are the positionals; `flags` maps a flag's long name to a boolean
+  (a switch), a string or number (a value), or an array (a repeatable flag). `-K` is `"k"`. `--json` is always
+  on. `--config` and `--help` are not a caller's to set: the config is the server's, the help is `GET /v1`.
+  Positionals are passed after `--`, so none can be read as a flag.
+- **The answer is the command's `--json`**, byte for byte. Errors are `chimera.error/v1`.
+- **Every route is in `GET /v1`.** Each row's `http` is its route and methods; `inlet nit` carries the Inlet's,
+  `POST /v1/inlet/nit`, with `"body":"chimera.nit/v1"` because that endpoint takes the element's payload, not
+  the command line. Only `serve` has `"http":null`.
+- **The exit code is the status**, and the `X-Chimera-Exit` header:
+
+  | Exit | Status | Meaning                                          |
+  |------|--------|--------------------------------------------------|
+  | `0`  | `200`  | OK; the answer is final.                         |
+  | `1`  | `422`  | It failed, or a gate refused.                    |
+  | `2`  | `400`  | Usage; nothing was attempted.                    |
+  | `3`  | `202`  | Pending; ask again later.                        |
+
+  The server's own refusals: `401` no or wrong token, `403` wrong host or origin, `404` no such command, `405`
+  wrong method (a `GET` on a command that writes), `500` a server error.
+- **Requests are synchronous.** The connection is the job: hanging up cancels the command, as an interrupt
+  does at a terminal; interrupting the server cancels every command it is running and waits for their
+  cleanup. One writing command runs at a time; reads run alongside. A lane's wait for its turn is its
+  `queued_ms`.
+- **Closed by default.** Without `CHIMERA_SERVE_TOKEN` the server listens on loopback only, refuses to start
+  on any other address, and refuses a request whose `Host` is not loopback. With it, every `/v1` request needs
+  `Authorization: Bearer <token>`. A request carrying another origin's `Origin` is refused either way, and a
+  `POST` must be `application/json`: one that declares any other type, or sends a body and declares none, is
+  refused (a `POST` with neither a type nor a body is the command with no arguments). `/healthz` needs no token. The Inlet endpoint is guarded by the Inlet's own
+  rules, not the token: its callers hold an edge session.
+- **stderr is the access log**: one JSON object per request with time, method, path, status, exit code, and
+  milliseconds. Never a query string, a body, or a header.
 
 ---
 

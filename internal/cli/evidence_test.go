@@ -263,10 +263,15 @@ func TestM1_2_SecretInTranscriptAbortsPushWithZeroRequests(t *testing.T) {
 		t.Fatalf("%d requests reached the store", fake.Requests())
 	}
 	assertNoTerm(t, r, token)
+	// With --json the refusal is a chimera.error/v1 object carrying the
+	// findings, and still nothing reaches the store ([M3-1]: every command
+	// answers --json).
 	j := run(t, repo, env, "capsule", "write", dir, "--intent", fxIntent, "--json")
-	if j.code != ExitUsage { // write is not a read command: --json is not in its table
+	if j.code != ExitError || !strings.HasPrefix(j.stdout, `{"schema":"chimera.error/v1","code":1,"command":"capsule write"`) ||
+		!strings.Contains(j.stdout, `"rule":"forge-token"`) || fake.Requests() != 0 {
 		t.Fatalf("%+v", j)
 	}
+	assertNoTerm(t, j, token)
 	// The configured secret itself, and a tenant value, are gate terms too.
 	clean := capsuleDir(t, repo, "deployed with "+env["CHIMERA_S3_SECRET_ACCESS_KEY"]+"\n")
 	run(t, repo, env, "capsule", "pack", clean, "--intent", fxIntent, "--checkpoint", fxCheckpoint)

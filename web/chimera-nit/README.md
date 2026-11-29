@@ -31,6 +31,9 @@ element a nit is about, the viewport, and the text, and POSTs them to the inlet 
   one edge (the edge must pass the page's `Host` through), or list the page's exact origin.
 - **Events.** `chimera-nit:sent` and `chimera-nit:error` bubble from the element with
   `detail: { status, body }`.
+- **Not the only client.** The endpoint is served by `chimera serve` when the `inlet` block is configured. An
+  agent posts the same body with `curl`, or runs `chimera inlet nit --text … --url …`; `chimera inlet inbox`
+  reads what was triaged.
 - **Size.** At most 8 KB gzipped; `go test ./web/...` enforces it.
 
 Posted body:

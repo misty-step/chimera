@@ -40,6 +40,8 @@ const (
 	MaxText     = 4000
 	MaxSelector = 1024
 	MaxURL      = 2048
+	MaxViewport = 100000 // CSS pixels, either side
+	MaxDPR      = 16
 )
 
 // Validate checks an owner nit. The message never repeats the input.
@@ -51,7 +53,7 @@ func (n Nit) Validate() error {
 		return fmt.Errorf("text must be 1 to %d characters", MaxText)
 	case len(n.Selector) > MaxSelector || !utf8.ValidString(n.Selector):
 		return fmt.Errorf("selector must be at most %d bytes", MaxSelector)
-	case n.Viewport.W < 0 || n.Viewport.H < 0 || n.Viewport.W > 100000 || n.Viewport.H > 100000 || n.Viewport.DPR < 0 || n.Viewport.DPR > 16:
+	case n.Viewport.W < 0 || n.Viewport.H < 0 || n.Viewport.W > MaxViewport || n.Viewport.H > MaxViewport || n.Viewport.DPR < 0 || n.Viewport.DPR > MaxDPR:
 		return fmt.Errorf("viewport out of range")
 	case len(n.URL) > MaxURL:
 		return fmt.Errorf("url too long")
@@ -211,7 +213,8 @@ func (c CommandClassifier) Classify(ctx context.Context, nit Nit, folio FolioSna
 	cmd.Stdout, cmd.Stderr = &out, io.Discard
 	// The classifier needs none of Chimera's own secrets.
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "CHIMERA_S3_") && !strings.HasPrefix(kv, "CHIMERA_FORGE_") {
+		if !strings.HasPrefix(kv, "CHIMERA_S3_") && !strings.HasPrefix(kv, "CHIMERA_FORGE_") && !strings.HasPrefix(kv, "CHIMERA_SERVE_") &&
+			!strings.HasPrefix(kv, "CHIMERA_INLET_TOKEN") && !strings.HasPrefix(kv, "CHIMERA_SENTRY_") {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}

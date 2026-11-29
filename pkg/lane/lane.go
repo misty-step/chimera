@@ -3,12 +3,13 @@ package lane
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"text/template"
@@ -53,15 +54,56 @@ type Spec struct {
 	Ring0      func(string) bool // reports Ring-0 paths; nil means none
 	Price      *Price            // nil when the model has no configured price
 	Now        func() time.Time  // nil means time.Now
+	// QueuedAt is when the work was requested; the wait until the lane begins
+	// is its queued phase. Zero means it did not wait.
+	QueuedAt time.Time
+	Budget   Budget // wall time the lane's scope allows; zero means the defaults
 }
 
-// Event is one line of transcript.jsonl. Every event names the checkpoint,
-// never a commit, so the Capsule can be sealed before any commit exists.
+// Budget is the wall time a lane may take before it is an anomaly: Base
+// before any change, plus PerLine for every line its diff adds or deletes
+// (PRODUCT.md §2.7).
+type Budget struct {
+	Base, PerLine time.Duration
+}
+
+// Default budget when config gives none.
+const (
+	DefaultBudgetBase    = 5 * time.Minute
+	DefaultBudgetPerLine = 6 * time.Second
+)
+
+func (b Budget) ms() (base, perLine int64) {
+	if b.Base <= 0 {
+		b.Base = DefaultBudgetBase
+	}
+	if b.PerLine <= 0 {
+		b.PerLine = DefaultBudgetPerLine
+	}
+	return b.Base.Milliseconds(), b.PerLine.Milliseconds()
+}
+
+// Event is one line of transcript.jsonl: one trace record. Every event names
+// the checkpoint, never a commit, so the Capsule can be sealed before any
+// commit exists.
+//
+// start, exec, output, verdict, artifact, phase, and end are what Chimera
+// observed. prompt is the prompt Chimera handed the harness (step "lane").
+// prompt, tool, decision, artifact, and note with step "harness" or
+// "verifier" are what that command reported in $CHIMERA_OUT/trace.jsonl:
+// claims, recorded as given.
 type Event struct {
 	Seq        int      `json:"seq"`
 	Checkpoint string   `json:"checkpoint"`
-	Event      string   `json:"event"` // start | exec | output | verdict | end
+	Event      string   `json:"event"` // start | exec | output | verdict | prompt | tool | decision | artifact | note | phase | end
 	Step       string   `json:"step,omitempty"`
+	Name       string   `json:"name,omitempty"`   // tool name; phase name
+	Body       string   `json:"text,omitempty"`   // prompt, decision, note; an artifact's caption
+	Input      string   `json:"input,omitempty"`  // tool input
+	Output     string   `json:"output,omitempty"` // tool output
+	Path       string   `json:"path,omitempty"`   // artifact
+	SHA256     string   `json:"sha256,omitempty"` // artifact Chimera sealed
+	Size       *int64   `json:"size,omitempty"`
 	Argv       []string `json:"argv,omitempty"`
 	Line       string   `json:"line,omitempty"`
 	Exit       *int     `json:"exit,omitempty"`
@@ -101,9 +143,66 @@ func (e Event) Text() string {
 		return fmt.Sprintf("%s %s %s", e.ID, state, e.Criterion)
 	case "end":
 		return "end " + e.Checkpoint
+	case "prompt", "decision", "note":
+		return e.Event + " " + oneLine(e.Body)
+	case "tool":
+		s := "tool " + e.Name
+		if e.Input != "" {
+			s += " " + oneLine(e.Input)
+		}
+		if e.Output != "" {
+			s += " → " + oneLine(e.Output)
+		}
+		if e.Exit != nil {
+			s += fmt.Sprintf(" exit %d", *e.Exit)
+		}
+		if e.WallMS != nil {
+			s += fmt.Sprintf(" · %dms", *e.WallMS)
+		}
+		return s
+	case "artifact":
+		s := "artifact " + e.Path
+		if e.Size != nil {
+			s += fmt.Sprintf(" %d bytes", *e.Size)
+		}
+		if e.Body != "" {
+			s += " " + oneLine(e.Body)
+		}
+		return s
+	case "phase":
+		if e.WallMS != nil {
+			return fmt.Sprintf("phase %s %dms", e.Name, *e.WallMS)
+		}
+		return "phase " + e.Name
 	}
 	return e.Event
 }
+
+// SearchText is what a trace search matches for this record: every word a
+// reader could want to find it by, and nothing that is only bookkeeping.
+func (e Event) SearchText() string {
+	switch e.Event {
+	case "start", "end", "phase":
+		return ""
+	case "exec":
+		if e.Exit != nil {
+			return ""
+		}
+		return strings.Join(e.Argv, " ")
+	case "output":
+		return e.Line
+	case "prompt", "decision", "note":
+		return e.Body
+	case "tool":
+		// The call on one line, what it answered on the next.
+		return strings.TrimSpace(strings.TrimSpace(e.Name+" "+e.Input) + "\n" + e.Output)
+	case "artifact":
+		return strings.TrimSpace(e.Path + " " + e.Body)
+	}
+	return e.Text()
+}
+
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 func short(h string) string {
 	if len(h) > 12 {
@@ -146,6 +245,7 @@ const maxTranscriptLines = 400
 type recorder struct {
 	checkpoint string
 	events     []Event
+	reported   int // records taken from trace files so far
 }
 
 func (r *recorder) add(e Event) int {
@@ -178,6 +278,114 @@ func (r *recorder) exec(step string, argv []string, res ExecResult) int {
 	r.output(step, res.Output)
 	exit, wall := res.ExitCode, res.WallMS
 	return r.add(Event{Event: "exec", Step: step, Exit: &exit, TimedOut: res.TimedOut, WallMS: &wall})
+}
+
+// TraceFile is where a harness or verifier may report what it did, one JSON
+// object per line, in $CHIMERA_OUT:
+//
+//	{"kind":"tool","name":"grep","input":"…","output":"…","exit":0,"wall_ms":12}
+//	{"kind":"prompt","text":"…"}   {"kind":"decision","text":"…"}
+//	{"kind":"artifact","path":"…","text":"…"}   {"kind":"note","text":"…"}
+//
+// input and output may be strings or any JSON value. The records join the
+// transcript in order, attributed to the step that wrote them.
+const TraceFile = "trace.jsonl"
+
+const (
+	// maxTraceRecords bounds reported records per lane; maxTraceField bounds
+	// one field of one record. What is cut is said, never dropped silently.
+	maxTraceRecords = 2000
+	maxTraceField   = 16 << 10
+)
+
+type reported struct {
+	Kind   string          `json:"kind"`
+	Name   string          `json:"name"`
+	Text   string          `json:"text"`
+	Input  json.RawMessage `json:"input"`
+	Output json.RawMessage `json:"output"`
+	Path   string          `json:"path"`
+	Exit   *int            `json:"exit"`
+	WallMS *int64          `json:"wall_ms"`
+}
+
+// field renders a reported value — a JSON string as its text, anything else
+// as compact JSON — valid UTF-8 and within the field bound. Compact JSON cut
+// at the bound is a JSON prefix, not JSON; the secret gate reads every string
+// it still holds as decoded (secretscan.JSONText), at push and in the Ledger.
+func field(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		var b bytes.Buffer
+		if json.Compact(&b, raw) != nil {
+			return ""
+		}
+		s = b.String()
+	}
+	return bound(s)
+}
+
+func bound(s string) string {
+	s = strings.ToValidUTF8(s, "�")
+	if len(s) > maxTraceField {
+		cut := strings.ToValidUTF8(s[:maxTraceField], "")
+		return fmt.Sprintf("%s…[%d more bytes]", cut, len(s)-len(cut))
+	}
+	return s
+}
+
+// ingest adds the records of a trace file, attributed to step. seen is what
+// an earlier step's read of the same file returned: when the file still
+// begins with it, only what follows is new; when it does not, the file was
+// rewritten, every record in it is this step's, and that is said. A line
+// that is not a record is counted and said, so a malformed report never
+// passes as silence.
+func (r *recorder) ingest(step string, data, seen []byte) {
+	fresh := data
+	switch {
+	case len(seen) == 0:
+	case bytes.HasPrefix(data, seen):
+		fresh = data[len(seen):]
+	default:
+		r.add(Event{Event: "note", Step: "lane", Body: fmt.Sprintf("%s was rewritten by the %s; every record in it is attributed to the %s", TraceFile, step, step)})
+	}
+	malformed, dropped := 0, 0
+	for _, raw := range strings.Split(string(fresh), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if r.reported >= maxTraceRecords {
+			dropped++
+			continue
+		}
+		var rep reported
+		if json.Unmarshal([]byte(line), &rep) != nil || rep.Kind == "" {
+			malformed++ // not JSON, or JSON that is not a record (no kind)
+			continue
+		}
+		e := Event{Step: step, Name: bound(rep.Name), Body: bound(rep.Text), Input: field(rep.Input), Output: field(rep.Output),
+			Path: bound(rep.Path), Exit: rep.Exit, WallMS: rep.WallMS}
+		switch rep.Kind {
+		case "prompt", "tool", "decision", "artifact", "note":
+			e.Event = rep.Kind
+		default:
+			// An unknown kind is kept as a note that names it.
+			e.Event = "note"
+			e.Name = bound(rep.Kind)
+		}
+		r.add(e)
+		r.reported++
+	}
+	if malformed > 0 {
+		r.add(Event{Event: "note", Step: "lane", Body: fmt.Sprintf("%d lines of %s from the %s are not JSON records", malformed, TraceFile, step)})
+	}
+	if dropped > 0 {
+		r.add(Event{Event: "note", Step: "lane", Body: fmt.Sprintf("%d records of %s from the %s exceed the %d-record bound", dropped, TraceFile, step, maxTraceRecords)})
+	}
 }
 
 // vars are the fields a command template may use.
@@ -249,6 +457,10 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	if err := ws.Put(ctx, "prompt.md", []byte(prompt+"\n")); err != nil {
 		return nil, err
 	}
+	if !spec.VerifyOnly && prompt != "" {
+		// The prompt is evidence: what the harness was asked, word for word.
+		rec.add(Event{Event: "prompt", Step: "lane", Body: bound(prompt)})
+	}
 	v := vars{
 		PromptFile: ws.OutDir() + "/prompt.md", OutDir: ws.OutDir(), Workspace: ws.Dir(),
 		Model: spec.Lane.Model, Effort: spec.Lane.Effort, Skill: spec.Lane.Skill, Prompt: spec.Lane.Prompt,
@@ -258,7 +470,7 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	env := append([]string{
 		"CHIMERA_OUT=" + ws.OutDir(), "CHIMERA_PROMPT_FILE=" + v.PromptFile, "CHIMERA_INTENT=" + spec.Intent,
 		"CHIMERA_CHECKPOINT=" + checkpoint, "CHIMERA_MODEL=" + spec.Lane.Model, "CHIMERA_EFFORT=" + spec.Lane.Effort,
-		"CHIMERA_CONTEXT_POLICY=" + spec.Lane.ContextPolicy,
+		"CHIMERA_CONTEXT_POLICY=" + spec.Lane.ContextPolicy, "CHIMERA_TRACE_FILE=" + ws.OutDir() + "/" + TraceFile,
 	}, spec.Env...)
 	if strings.HasPrefix(spec.Lane.ContextPolicy, "push") {
 		if err := ws.Put(ctx, "scent.txt", []byte(spec.Scent)); err != nil {
@@ -300,7 +512,10 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		verdicts = append(verdicts, vd)
 	}
 
-	// Harness.
+	// Harness. The boot phase ends here: everything before this line was
+	// provisioning.
+	booted := now()
+	var traced []byte // the trace file as the harness left it
 	var hres ExecResult
 	hargv, herr := render(spec.Harness.Argv, v)
 	if spec.VerifyOnly {
@@ -313,7 +528,17 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		rec.add(Event{Event: "output", Step: "harness", Line: hres.Err})
 	} else {
 		hres = ws.Exec(ctx, hargv, env, spec.Harness.Timeout)
+	}
+	// The execute phase is the harness and nothing else: it ends the moment
+	// the subprocess exits, before a byte of what it reported is fetched or
+	// parsed — a large trace is the lane's work to read, not the harness's.
+	executed := now()
+	if !spec.VerifyOnly && herr == nil && len(hargv) > 0 {
 		rec.exec("harness", spec.Harness.Argv, hres)
+		if raw, err := ws.Read(ctx, TraceFile); err == nil {
+			rec.ingest("harness", raw, nil)
+			traced = raw
+		}
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -374,6 +599,10 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	default:
 		addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verdicts.json is readable", Pass: false, Evidence: "cannot read verdicts.json"})
 	}
+	if raw, err := ws.Read(ctx, TraceFile); err == nil {
+		rec.ingest("verifier", raw, traced)
+	}
+	verified := now()
 
 	diff, err := ws.Diff(ctx)
 	if err != nil {
@@ -420,10 +649,21 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 			}
 		}
 	}
-	rec.add(Event{Event: "end"})
-	ended := now()
-	metrics.WallMS = ended.Sub(started).Milliseconds()
+	// Artifacts: what the lane leaves behind besides this transcript.
+	artifact := func(path string, data []byte) {
+		sum := sha256.Sum256(data)
+		size := int64(len(data))
+		rec.add(Event{Event: "artifact", Step: "lane", Path: path, SHA256: hex.EncodeToString(sum[:]), Size: &size})
+	}
+	artifact(capsule.MemberDiff, diff)
+	artifact("proof/harness.log", hres.Output)
+	artifact("proof/verifier.log", vres.Output)
 
+	// Seal everything the timing does not depend on before the clock stops:
+	// the transcript is serialized and compressed, every member written and
+	// hashed. What remains after the clock is the timing itself — the phase
+	// records and metrics.json, a few hundred bytes that cannot hold their own
+	// duration — appended as a second zstd frame and hashed forward.
 	dir, err := os.MkdirTemp("", "chimera-capsule-")
 	if err != nil {
 		return nil, fmt.Errorf("cannot create capsule directory")
@@ -433,32 +673,62 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 			os.RemoveAll(dir)
 		}
 	}()
-	var transcript bytes.Buffer
-	enc := json.NewEncoder(&transcript)
-	enc.SetEscapeHTML(false)
-	for _, e := range rec.events {
-		enc.Encode(e)
+	encode := func(events []Event) []byte {
+		var b bytes.Buffer
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false)
+		for _, e := range events {
+			enc.Encode(e)
+		}
+		return b.Bytes()
 	}
+	sealer := capsule.NewSealer(dir)
+	body := len(rec.events)
 	vjson, _ := json.MarshalIndent(verdicts, "", "  ")
+	for _, m := range []struct {
+		name string
+		data []byte
+	}{
+		{capsule.MemberTranscript, capsule.Zstd(encode(rec.events))},
+		{capsule.MemberDiff, diff},
+		{capsule.MemberVerdicts, append(vjson, '\n')},
+		{"proof/harness.log", hres.Output},
+		{"proof/verifier.log", vres.Output},
+	} {
+		if err = sealer.Write(m.name, m.data); err != nil {
+			return nil, err
+		}
+	}
+
+	// Timing: four boundaries of one clock, so the phases sum to the total.
+	ended := now()
+	metrics.WallMS = ended.Sub(started).Milliseconds()
+	timing := capsule.Timing{
+		BootMS: booted.Sub(started).Milliseconds(), ExecuteMS: executed.Sub(booted).Milliseconds(),
+		VerifyMS: verified.Sub(executed).Milliseconds(),
+	}
+	timing.CollectMS = metrics.WallMS - timing.BootMS - timing.ExecuteMS - timing.VerifyMS
+	if !spec.QueuedAt.IsZero() && started.After(spec.QueuedAt) {
+		timing.QueuedMS = started.Sub(spec.QueuedAt).Milliseconds()
+	}
+	scope := capsule.DiffScope(diff)
+	baseMS, perLineMS := spec.Budget.ms()
+	timing = timing.Judge(scope, baseMS, perLineMS)
+	metrics.Timing, metrics.Scope = &timing, &scope
+	for _, name := range capsule.Phases {
+		ms, _ := timing.Phase(name)
+		rec.add(Event{Event: "phase", Step: "lane", Name: name, WallMS: &ms})
+	}
+	rec.add(Event{Event: "end"})
+
 	mjson, _ := json.MarshalIndent(metrics, "", "  ")
-	members := map[string][]byte{
-		capsule.MemberTranscript: capsule.Zstd(transcript.Bytes()),
-		capsule.MemberDiff:       diff,
-		capsule.MemberVerdicts:   append(vjson, '\n'),
-		capsule.MemberMetrics:    append(mjson, '\n'),
-		"proof/harness.log":      hres.Output,
-		"proof/verifier.log":     vres.Output,
+	if err = sealer.Append(capsule.MemberTranscript, capsule.Zstd(encode(rec.events[body:]))); err != nil {
+		return nil, err
 	}
-	for name, data := range members {
-		p := filepath.Join(dir, filepath.FromSlash(name))
-		if err = os.MkdirAll(filepath.Dir(p), 0o755); err == nil {
-			err = os.WriteFile(p, data, 0o644)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("cannot write capsule member %s", name)
-		}
+	if err = sealer.Write(capsule.MemberMetrics, append(mjson, '\n')); err != nil {
+		return nil, err
 	}
-	addr, err := capsule.Pack(dir, capsule.Meta{
+	addr, err := sealer.Seal(capsule.Meta{
 		Intent: spec.Intent, Checkpoint: checkpoint, Repo: spec.Repo, BaseSHA: spec.BaseSHA, Lane: spec.Lane,
 		StartedAt: started, EndedAt: ended, Tags: spec.Tags,
 	})

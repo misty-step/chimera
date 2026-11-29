@@ -22,6 +22,9 @@ lanes:
   default: { model: example-model, harness: example-agent, effort: high, context_policy: push, runner: local }
 prices:
   example-model: { input_per_mtok: 1.00, output_per_mtok: 4.00 }
+timing:
+  budget: 5m                  # wall time a lane may take before any change; longer is an anomaly
+  per_line: 6s                # added to the budget per line the lane's diff adds or deletes
 observability:
   allow: []                   # in the audited repo: rule IDs to waive, or ["*"] to opt out of lint observability
 risk:

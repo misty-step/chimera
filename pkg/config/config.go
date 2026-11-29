@@ -41,6 +41,7 @@ type Config struct {
 	Forge     Forge                     `yaml:"forge"`
 	Land      Land                      `yaml:"land"`
 	Inlet     Inlet                     `yaml:"inlet"`
+	Timing    Timing                    `yaml:"timing"`
 
 	Observability Observability `yaml:"observability"`
 
@@ -158,8 +159,16 @@ type Inlet struct {
 	Classifier      Harness  `yaml:"classifier"`      // external command: nit JSON on stdin, decision JSON on stdout
 }
 
+// Timing is the wall-time budget a lane is judged against (PRODUCT.md §2.7):
+// Budget before any change, plus PerLine for every changed line. A lane that
+// takes longer is recorded as an anomaly. Empty means the lane defaults.
+type Timing struct {
+	Budget  string `yaml:"budget"`   // Go duration
+	PerLine string `yaml:"per_line"` // Go duration
+}
+
 // SecretEnv lists the environment variables Chimera treats as secrets.
-var SecretEnv = []string{"CHIMERA_S3_ACCESS_KEY_ID", "CHIMERA_S3_SECRET_ACCESS_KEY", "CHIMERA_S3_SESSION_TOKEN", "CHIMERA_FORGE_TOKEN"}
+var SecretEnv = []string{"CHIMERA_S3_ACCESS_KEY_ID", "CHIMERA_S3_SECRET_ACCESS_KEY", "CHIMERA_S3_SESSION_TOKEN", "CHIMERA_FORGE_TOKEN", "CHIMERA_SERVE_TOKEN", "CHIMERA_INLET_TOKEN", "CHIMERA_SENTRY_DSN"}
 
 // Env is a read-only view of the process environment.
 type Env func(key string) string
@@ -286,6 +295,8 @@ func applyEnv(cfg *Config, env Env) {
 	str("CHIMERA_FORGE_API", &cfg.Forge.API)
 	str("CHIMERA_FORGE_DIR", &cfg.Forge.Dir)
 	str("CHIMERA_LAND_TARGET", &cfg.Land.Target)
+	str("CHIMERA_TIMING_BUDGET", &cfg.Timing.Budget)
+	str("CHIMERA_TIMING_PER_LINE", &cfg.Timing.PerLine)
 	str("CHIMERA_INLET_REPO", &cfg.Inlet.Repo)
 	str("CHIMERA_INLET_ISSUER", &cfg.Inlet.Issuer)
 	str("CHIMERA_INLET_AUDIENCE", &cfg.Inlet.Audience)
@@ -377,6 +388,12 @@ func (c *Config) validate() error {
 	case "", "rebase", "squash":
 	default:
 		return &LoadError{Path: c.Path, Msg: "land.strategy: must be rebase or squash"}
+	}
+	if err := checkDuration(c.Timing.Budget); err != nil {
+		return &LoadError{Path: c.Path, Msg: fmt.Sprintf("timing.budget: %v", err)}
+	}
+	if err := checkDuration(c.Timing.PerLine); err != nil {
+		return &LoadError{Path: c.Path, Msg: fmt.Sprintf("timing.per_line: %v", err)}
 	}
 	if err := checkDuration(c.Inlet.Debounce); err != nil {
 		return &LoadError{Path: c.Path, Msg: fmt.Sprintf("inlet.debounce: %v", err)}

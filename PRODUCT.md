@@ -28,6 +28,8 @@ configuration, never in this repository.
    plus FTS5 has measurably missed on a Bench. Context policy is itself a Bench variable.
 6. **Deep modules, small surfaces.** Each primitive below hides a hard problem behind a few verbs. Adding a verb
    requires a Folio change.
+7. **Headless first.** An agent is the first user. Every action Chimera has is a command that answers `--json`,
+   and every command is an HTTP endpoint with the same answer. No workflow exists only in a page.
 
 ---
 
@@ -68,6 +70,7 @@ cas/sha256-<hex>/
   transcript.jsonl.zst    # agent transcript, zstd
   diff.patch              # base_sha..result, git format
   verdicts.json           # [{id, criterion, pass, evidence}] keyed by acceptance ID
+  metrics.json            # wall_ms, usage, cost_usd; timing and scope (§2.7)
   proof/*                 # screenshots, video, logs, coverage
 ```
 
@@ -84,7 +87,9 @@ cas/sha256-<hex>/
 - **Secret gate.** Built-in rules (cloud access keys, forge tokens, chat tokens, PEM private keys, JWTs,
   high-entropy values assigned to `key|secret|token|password` names) plus every value from the tenant block of
   the loaded config, plus the optional tenant denylist. Findings report `member:line:col rule-id` and never the
-  matched value. There is no silent redaction; redaction is an explicit, recorded step before packing.
+  matched value. There is no silent redaction; redaction is an explicit, recorded step before packing. JSON is
+  read as well as scanned: a string whose escapes hide it from the bytes (a secret holding `\`, `"`, or `&`) is
+  scanned as decoded, in every transcript line and every JSON member.
 - **Provenance.** `chimera why <file:line>` runs `git blame --porcelain` for that line, parses the commit's
   trailers, fetches the Capsule, and prints Intent, Capsule, lane, and the verdicts covering that file.
 
@@ -132,6 +137,9 @@ never committed to Git.
 - **Anchors, not calendars.** Every entry is anchored to `path@blob` or `<commit>`. Freshness is mechanical: an
   entry is `fresh` when the blob at `path` on `HEAD` still equals its anchor; otherwise `drift = N` where `N` is
   the number of commits that touched `path` since the anchor. Wall-clock age never affects ranking.
+- **Traces.** Every Capsule with a transcript also yields one `traces` row (its run, with timing and scope) and
+  one FTS5 row per trace record (§2.7). They are derived like everything else: dropped and replayed by `rebuild`,
+  and part of the canonical dump.
 - **Supersession.** An entry may declare `supersedes: <entry-id>`. Superseded entries are excluded from
   pre-flight and ranked last in queries unless `--include-superseded` is passed.
 - **Pre-flight.** `chimera preflight --repo R --paths P… [--failure <text>]` emits at most 2048 bytes of scent:
@@ -153,6 +161,8 @@ never committed to Git.
   single score.
 - Squash and rebase preserve trailers: the lander writes the union of all source commits' trailers, de-duplicated
   and in original order.
+- `trail` is also the noun for the traces behind the evidence: `chimera trail search` finds runs by what their
+  traces say and where their wall clock went; `chimera trail show <capsule>` loads one trace (§2.7).
 
 ### 2.5 Land — MergeTrain: many writers, one lander
 
@@ -198,6 +208,82 @@ One endpoint, `POST /v1/inlet/nit`, and one web component, `<chimera-nit>`.
   and zero compute beyond the append.
 - `<chimera-nit>` is a dependency-free custom element (≤ 8 KB gzipped) that captures URL, selector, viewport, and
   text. It holds no credentials; the edge session does.
+- The element is one client of the endpoint, not the only one. `chimera serve` mounts the endpoint when the
+  `inlet` block is configured (and refuses to start on half of one). `chimera inlet nit --text …` sends one nit
+  through the same handler in process: an owner by the edge token in `CHIMERA_INLET_TOKEN`, anyone else to triage.
+  Its flags are the payload's fields — `--url`, `--selector`, `--viewport-w`, `--viewport-h`, `--dpr` — so a nit
+  says the same from a terminal as from the element, and `GET /v1` lists its route, `POST /v1/inlet/nit`, with
+  the body it takes (`chimera.nit/v1`).
+  `chimera inlet inbox` reads the triage inbox, newest first; it prints bodies as received and acts on none.
+
+### 2.7 Trace — what every run did, and where its time went
+
+Trace is not a seventh primitive. It is the Capsule's transcript, made complete; the Ledger's index of it; and
+two Trail verbs that read it. Nothing about a run lives anywhere a Capsule does not.
+
+- **Records.** `transcript.jsonl` is one trace record per line, each with `seq`, `checkpoint`, `event`, and the
+  `step` that produced it. Chimera records what it observed: `start`, `exec` (argv, exit, wall time), `output`,
+  `verdict`, `artifact` (path, SHA-256, size of what it sealed), `phase`, `end` — and `prompt`, the prompt it
+  handed the harness, word for word. A harness or verifier reports what only it knows by appending JSON lines
+  to `$CHIMERA_OUT/trace.jsonl` (also `$CHIMERA_TRACE_FILE`):
+
+  ```text
+  {"kind":"prompt","text":"…"}
+  {"kind":"tool","name":"grep","input":"…","output":"…","exit":0,"wall_ms":12}
+  {"kind":"decision","text":"…"}   {"kind":"artifact","path":"…","text":"…"}   {"kind":"note","text":"…"}
+  ```
+
+  Those join the transcript in order, attributed to `step: harness` or `step: verifier`: claims, recorded as
+  given. The verifier's records are whatever the file holds beyond what the harness left; if the verifier
+  rewrote the file instead, every record in it is the verifier's and the transcript says so. `input` and
+  `output` may be any JSON. At most 2000 reported records per lane and 16 KiB per field; a line that is not a
+  record (not JSON, or JSON with no `kind`), a record past the bound, and bytes cut from a field are each said
+  in the transcript, never dropped silently. An unknown `kind` is kept as a `note` that names it.
+- **Timing.** `metrics.json` carries `timing`, integer milliseconds measured at four boundaries of one clock, so
+  the five phases sum to the total exactly:
+
+  | Phase        | From → to                                                                      |
+  |--------------|--------------------------------------------------------------------------------|
+  | `queued_ms`  | the work was requested → the lane began provisioning                           |
+  | `boot_ms`    | provisioning the sandbox → the harness is about to start                       |
+  | `execute_ms` | the harness, from its start to the moment its process exits                    |
+  | `verify_ms`  | fetching the harness's trace, the verifier, and reading its verdicts and trace |
+  | `collect_ms` | the diff, the Ring-0 check, usage, the transcript, every member → sealed       |
+  | `total_ms`   | the sum; `wall_ms` is `total_ms − queued_ms`                                   |
+
+  "Requested" is when the command was given: for `run`, the invocation; for a lane of a Bench, when the Bench
+  was accepted (lanes run in order, so later lanes wait); for a landing, when the lander started; over HTTP,
+  when the request arrived (a write waits its turn). The clock stops once the transcript is serialized and
+  every member written and hashed; only the timing itself — the phase records and `metrics.json`, a few hundred
+  bytes that cannot hold their own duration — is appended after it (a second zstd frame of the transcript) as
+  the Capsule is sealed. Sandbox teardown happens after the Capsule is sealed and is not in it.
+- **Scope and anomaly.** `metrics.json` also carries `scope: {files, lines}`: the files the lane's diff touches
+  and the lines it adds or deletes. A lane's **budget** is `timing.budget` of wall time before any change plus
+  `timing.per_line` for every changed line (defaults `5m` and `6s`). `timing.budget_ms` records the budget the
+  lane was judged against, `timing.anomaly` is `true` when `total_ms` exceeds it — wall time out of proportion
+  to scope — and `timing.dominant` names the longest phase either way, so a slow run says where to look. An
+  anomaly is a finding about time, never a verdict: it does not fail a lane.
+- **Screened before storage, twice.** The secret gate scans the transcript like every other member: a secret
+  in a harness's output or in its trace file refuses the whole Capsule before the first request (§2.1), so it
+  is never stored and never indexed. And because a gate's terms grow, the Ledger screens again with the gate
+  of the day before anything a Capsule says enters the index: a trace record it matches is indexed as
+  `[screened: <rule-ids>]` and counted in `screened`, and so is a matching line of a verdict or a claim in
+  `entries`. `trail show` applies the same screen to the records and verdicts it prints, and `trail search`
+  does not echo back a query or repository name that is itself secret-shaped. Screening reads text as it reads, not
+  as JSON encodes it — and a field that is itself JSON (a tool's structured input or output) is opened and read as
+  decoded at every depth, at push and in the Ledger alike; one cut at the 16 KiB field bound is no longer JSON, and
+  every string it still holds, the one the cut runs through included, is read as decoded all the same. A Bench keeps
+  what a lane said only once its Capsule is stored: a lane the gate refused shows in the report, HTML or JSON, as
+  missing proof with its reason and nothing more. The Capsule stays immutable; the index and the output hold rule
+  IDs, never values.
+- **Search on demand.** `chimera trail search [text] [--query text] [--kind k] [--slow-over d] [--phase p]
+  [--anomalous] [--repo r] [--limit n]` reads the index only — no Capsule is fetched. Every word of the text
+  must appear in one record. `--slow-over` keeps runs whose `--phase` (default the total) took longer than a
+  duration (`90s`, `2m`; a bare number is milliseconds); `--anomalous` keeps runs over budget. Each run in the
+  answer carries its timing and scope and at most three matching records as snippets; `total` and `matches`
+  say how much more there is. Order: slowest first when the search is about time, newest first otherwise,
+  ties by address. `chimera trail show <capsule> [--kind k]` fetches and verifies one Capsule and prints its
+  whole trace. An agent searches a year of runs and reads one, without holding any of them in context.
 
 ### Ring-0 policy lock
 
@@ -237,10 +323,15 @@ harnesses:
   example-agent: { command: ["example-agent", "--prompt-file", "{{.PromptFile}}"] }
 prices:
   example-model: { input_per_mtok: 1.00, output_per_mtok: 4.00 }
+timing:
+  budget: 5m          # wall time a lane may take before any change; longer is an anomaly (§2.7)
+  per_line: 6s        # added to the budget per changed line
 ```
 
-- Secrets come only from env (`CHIMERA_S3_ACCESS_KEY_ID`, `CHIMERA_S3_SECRET_ACCESS_KEY`, …). A config file
-  containing a secret-shaped value is a load error.
+- Secrets come only from env (`CHIMERA_S3_ACCESS_KEY_ID`, `CHIMERA_S3_SECRET_ACCESS_KEY`, `CHIMERA_FORGE_TOKEN`,
+  `CHIMERA_SERVE_TOKEN`, `CHIMERA_INLET_TOKEN`, `CHIMERA_SENTRY_DSN`). A config file containing a secret-shaped
+  value is a load error. Every one of them is a gate term, and none is passed to a harness, a verifier, or a
+  classifier.
 - Every tenant value in the loaded config is automatically part of the tenant-leak denylist.
 
 ---
@@ -248,7 +339,7 @@ prices:
 ## 4. Implementation constraints
 
 - Go 1.23+, one module, one binary: `cmd/chimera`. `go vet ./...` and `go test ./...` are clean.
-- Layout: `cmd/chimera` (entry only) · `internal/cli` (commands, output, exit codes) · `pkg/config` ·
+- Layout: `cmd/chimera` (entry only) · `internal/cli` (commands, output, exit codes, the HTTP server) · `pkg/config` ·
   `pkg/secretscan` · `pkg/objstore` (S3 SigV4 client + loopback fake) · `pkg/gitx` (trailers, blame) ·
   `pkg/capsule` · `pkg/ledger` · `pkg/lane` · later `pkg/trail`, `pkg/land`, `pkg/forge`, `pkg/inlet`,
   `web/chimera-nit`.
@@ -359,9 +450,63 @@ never touches paths outside the fence.
 
 ---
 
-## 7. Non-goals
+## 7. Milestone 3 — headless parity and traces
 
-- A hosted SaaS, accounts, or billing. Chimera is a binary plus your own object store.
+**[M3-1] Agent parity: one command table, two surfaces.**
+- Every command answers `--json` with one object carrying a `schema` (JSON lines for a stream), including the
+  commands that write: `ring0 lock`, `capsule pack|push|write|attach`, `ledger index|rebuild`. Without the flag
+  they print what they always printed. `--help --json` emits the command table itself as `chimera.help/v1`:
+  every command's arguments, flags, whether it writes, and its HTTP route.
+- `chimera serve [--addr host:port]` serves that table per `DESIGN.md` §1.6. It has no handlers of its own: a
+  request becomes an invocation of the same code a terminal reaches, so the two surfaces cannot drift apart.
+  `GET /healthz` reports status and the running release. With `CHIMERA_SENTRY_DSN` set, a server error is
+  forwarded to that sink, screened by the gate; the repository passes its own `chimera lint observability`.
+- The Inlet is reachable headlessly: mounted by `serve`, and as `chimera inlet nit` and `chimera inlet inbox`
+  (§2.6).
+- There is no schedule primitive to expose, and none is added (§8).
+- Tests (`TestM3_1_*`): every command but `serve` has `--json` in its table row and each writing command
+  answers one object; `--help --json` equals the table; every table row is an endpoint and nothing else is;
+  for a set of commands the HTTP body is byte-identical to the command line's `--json` and the status is the
+  exit code (`0→200`, `1→422`, `2→400`, `3→202`); a command that writes refuses `GET`; a missing or wrong
+  token is `401`, a non-loopback host without a token and a cross-origin request are `403`, and `serve`
+  refuses a non-loopback address without a token; a `POST` that declares any type but JSON is refused, body or
+  no body; interrupting `serve` cancels the command that is running and tears its sandbox down; a panic is
+  `500`, forwarded to the sink with its message screened; a nit sent from the command line and over HTTP is triaged or, for an owner, becomes a task Intent,
+  and the inbox lists it; half an `inlet` block refuses to start.
+
+**[M3-2] Trace capture and wall-clock timing.** Every lane records the trace and the timing of §2.7 in its
+Capsule; `run --json` and each Bench lane report `timing` and `scope`. Tests (`TestM3_2_*`): with a scripted clock
+the five phases are exact, sum to `total_ms`, and the budget and anomaly flag follow from the scope; on a trace at
+its bound, `execute_ms` ends before the trace is fetched and `collect_ms` after the transcript is serialized and
+every member written; a lane within budget is not an anomaly; the prompt, the harness's reported prompt, tool
+calls (string and structured), decision, and artifact, the sealed artifacts with hashes, and one record per phase
+are in the transcript in order; verifier records follow harness records, and none is lost whether the file was
+appended to, left without a trailing newline, or rewritten; a verify-only lane records no prompt; malformed lines,
+unknown kinds, oversized fields, and records past the bound are said; a later lane of a Bench, and an HTTP write
+that waited its turn, are charged the wait as `queued_ms`; a secret in the trace file blocks the Capsule with
+nothing stored, including one that JSON escapes, at any depth of a tool's structured output, whole or cut at the
+field bound; and a lane the gate refused leaves nothing it said in the Bench report, HTML or JSON.
+
+**[M3-3] Trace search.** The Ledger (schema 2) adds `traces(capsule, repo, intent, checkpoint, started_at,
+ended_at, model, harness, runner, tags, verdicts, pass, timed, queued_ms, boot_ms, execute_ms, verify_ms,
+collect_ms, total_ms, budget_ms, anomaly, dominant, files, lines, records, screened)` and an FTS5 table over trace
+record text; a database of an older schema asks for `ledger rebuild`. `chimera trail search` and `chimera trail
+show` per §2.7. Tests (`TestM3_3_*`): search by text, kind, repository, phase bound, and anomaly, alone and
+combined, with the documented order and bounds; a Capsule sealed before timing existed is found by total and never
+by phase; incremental `index` and `rebuild` give the same dump with traces in it; a secret in a Capsule already in
+the store — in a trace record or a verdict, verbatim or behind JSON escapes, at any depth of structured tool output,
+whole or cut at the field bound — is absent from the index, the dump, `ledger query`, every search answer, and
+`trail show`, which hold the rule ID instead; a secret-shaped query, repository name, or address is not echoed back;
+end to end, a slow run is found by `--slow-over` and `--anomalous`, and a fast one is not found by `--slow-over`.
+
+---
+
+## 8. Non-goals
+
+- A hosted SaaS, accounts, or billing. Chimera is a binary plus your own object store. `chimera serve` is that
+  binary behind a port, for the agents and scripts of whoever runs it.
+- A scheduler. Chimera has no schedule primitive: cron, a CI trigger, or an agent calls `chimera run`, `chimera
+  land run`, or their endpoints.
 - An agent or model wrapper. Harnesses are external commands.
 - Embedding or vector retrieval (until a Bench shows FTS5 missing; see Doctrine 5).
 - Evidence storage in Git, and Git storage in the object store.

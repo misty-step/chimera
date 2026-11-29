@@ -101,9 +101,10 @@ func TestM1_1_GlobalFlagsParseBeforeCommandWords(t *testing.T) {
 	if before != after {
 		t.Fatalf("flag position changes the result:\n%+v\n%+v", before, after)
 	}
-	// A leading flag still obeys the command's own table.
-	if r := run(t, repo, nil, "--json", "ring0", "lock"); r.code != ExitUsage || !strings.Contains(r.stdout, `"code":2`) {
-		t.Fatalf("--json ring0 lock: %+v", r)
+	// A leading flag still obeys the command's own table: serve is the one
+	// command with no --json, because it answers over HTTP instead ([M3-1]).
+	if r := run(t, repo, nil, "--json", "serve"); r.code != ExitUsage || !strings.Contains(r.stdout, `"code":2`) {
+		t.Fatalf("--json serve: %+v", r)
 	}
 	for _, args := range [][]string{{"--config"}, {"--bogus", "version"}, {"--intent", "x", "version"}, {"-K", "3", "version"}} {
 		r := run(t, repo, nil, args...)
@@ -127,7 +128,7 @@ func TestM1_1_HelpDoesNotExcuseAnUnknownCommand(t *testing.T) {
 		t.Fatalf("%q", r.stderr)
 	}
 	// Help for things that exist still exits 0 on stdout, in either position.
-	for _, args := range [][]string{{"--help"}, {"--help", "version"}, {"version", "--help"}, {"--help", "lint"}, {"-h", "capsule", "push"}, {"--json", "--help"}} {
+	for _, args := range [][]string{{"--help"}, {"--help", "version"}, {"version", "--help"}, {"--help", "lint"}, {"-h", "capsule", "push"}, {"-q", "--help"}} {
 		r := run(t, dir, nil, args...)
 		if r.code != ExitOK || r.stderr != "" || !strings.HasPrefix(r.stdout, "usage: chimera") {
 			t.Fatalf("%v: %+v", args, r)

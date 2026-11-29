@@ -53,8 +53,32 @@ func runCapsulePack(c *ctx) error {
 	if err != nil {
 		return failed(c.args[0], err, "nothing packed")
 	}
-	fmt.Fprintln(c.inv.Stdout, addr)
-	return nil
+	return c.value(string(addr), writeResult{Schema: "chimera.capsule.pack/v1", Capsule: string(addr)})
+}
+
+// writeResult is what a command that writes one thing answers under --json:
+// the same value its plain output prints, in an object with a schema.
+type writeResult struct {
+	Schema   string `json:"schema"`
+	Capsule  string `json:"capsule,omitempty"`
+	Commit   string `json:"commit,omitempty"`
+	Intent   string `json:"intent,omitempty"`
+	Uploaded *int   `json:"uploaded,omitempty"`
+	Existing *int   `json:"existing,omitempty"`
+}
+
+// value writes a command's single result: the bare value for a pipe, or the
+// object under --json.
+func (c *ctx) value(plain string, obj any) error {
+	if c.json {
+		return c.emitJSON(obj)
+	}
+	_, err := fmt.Fprintln(c.inv.Stdout, plain)
+	return err
+}
+
+func pushed(res capsule.PushResult) writeResult {
+	return writeResult{Schema: "chimera.capsule.push/v1", Capsule: string(res.Address), Uploaded: &res.Uploaded, Existing: &res.Existing}
 }
 
 func (c *ctx) push(dir string) (capsule.PushResult, error) {
@@ -104,7 +128,9 @@ func runCapsulePush(c *ctx) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(c.inv.Stdout, res.Address)
+	if err := c.value(string(res.Address), pushed(res)); err != nil {
+		return err
+	}
 	c.info("capsule push: %s  %s  %d uploaded, %d already present; every object read back and verified",
 		c.status("PASS"), short(string(res.Address)), res.Uploaded, res.Existing)
 	return nil
@@ -132,7 +158,9 @@ func runCapsuleWrite(c *ctx) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(c.inv.Stdout, res.Address)
+	if err := c.value(string(res.Address), pushed(res)); err != nil {
+		return err
+	}
 	c.info("capsule write: %s  %s  %d uploaded, %d already present; every object read back and verified",
 		c.status("PASS"), short(string(res.Address)), res.Uploaded, res.Existing)
 	return nil
@@ -308,7 +336,9 @@ func runCapsuleAttach(c *ctx) error {
 	if err != nil {
 		return failed(c.args[0], err, "history unchanged")
 	}
-	fmt.Fprintln(c.inv.Stdout, newSHA)
+	if err := c.value(newSHA, writeResult{Schema: "chimera.capsule.attach/v1", Commit: newSHA, Capsule: string(addr), Intent: intent}); err != nil {
+		return err
+	}
 	if unsigned > 0 {
 		c.info("capsule attach: %d rewritten commits were signed; a rewritten commit cannot keep its signature, sign again if required", unsigned)
 	}

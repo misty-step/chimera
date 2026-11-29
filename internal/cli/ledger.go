@@ -58,10 +58,27 @@ func (c *ctx) ledgerSource(cfg *config.Config) (ledger.Source, error) {
 	if src.RepoDir == "" && src.Store == nil {
 		return src, usageErr("sources", "not in a git work tree and no store configured", "nothing to index")
 	}
+	// The gate that guards the store also screens what the trace index may hold.
+	gate, err := c.gate(cfg)
+	if err != nil {
+		return src, err
+	}
+	src.Gate = gate
 	return src, nil
 }
 
-func (c *ctx) reportIndex(verb string, path string, src ledger.Source, st ledger.Stats) {
+type indexResult struct {
+	Schema string `json:"schema"`
+	Path   string `json:"path"`
+	ledger.Stats
+}
+
+func (c *ctx) reportIndex(verb string, path string, src ledger.Source, st ledger.Stats) error {
+	if c.json {
+		if err := c.emitJSON(indexResult{Schema: "chimera.ledger.index/v1", Path: path, Stats: st}); err != nil {
+			return err
+		}
+	}
 	if src.RepoDir == "" {
 		c.info("ledger %s: not in a git work tree; T0 documents skipped", verb)
 	}
@@ -71,8 +88,9 @@ func (c *ctx) reportIndex(verb string, path string, src ledger.Source, st ledger
 	if st.Rejected > 0 {
 		c.info("ledger %s: %d capsules failed verification and were not indexed", verb, st.Rejected)
 	}
-	c.info("ledger %s: %s  %d entries, %d lanes (+%d −%d T0, +%d capsules)  %s", verb, c.status("PASS"),
-		st.EntryCount, st.LaneCount, st.T0Added, st.T0Removed, st.Capsules, path)
+	c.info("ledger %s: %s  %d entries, %d lanes (+%d −%d T0, +%d capsules), %d traces  %s", verb, c.status("PASS"),
+		st.EntryCount, st.LaneCount, st.T0Added, st.T0Removed, st.Capsules, st.TraceCount, path)
+	return nil
 }
 
 func runLedgerIndex(c *ctx) error {
@@ -97,8 +115,7 @@ func runLedgerIndex(c *ctx) error {
 	if err != nil {
 		return failed("ledger", err, "index rolled back")
 	}
-	c.reportIndex("index", path, src, st)
-	return nil
+	return c.reportIndex("index", path, src, st)
 }
 
 func runLedgerRebuild(c *ctx) error {
@@ -119,8 +136,7 @@ func runLedgerRebuild(c *ctx) error {
 		return failed("ledger", err, "run 'chimera ledger rebuild' again")
 	}
 	defer l.Close()
-	c.reportIndex("rebuild", path, src, st)
-	return nil
+	return c.reportIndex("rebuild", path, src, st)
 }
 
 // openLedger opens an existing Ledger for reading. A missing database is an
@@ -272,6 +288,7 @@ func runLedgerStatus(c *ctx) error {
 		{"T3", strconv.Itoa(st.Tiers[ledger.T3])},
 		{"CAPSULES", strconv.Itoa(st.Capsules)},
 		{"LANES", strconv.Itoa(st.Lanes)},
+		{"TRACES", strconv.Itoa(st.Traces)},
 		{"DIGEST", short(st.Digest)},
 	}
 	fmt.Fprint(c.inv.Stdout, grid(rows))

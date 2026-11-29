@@ -29,6 +29,7 @@ import (
 	"chimera/pkg/capsule"
 	"chimera/pkg/gitx"
 	"chimera/pkg/objstore"
+	"chimera/pkg/secretscan"
 )
 
 // Authority tiers. A lower tier never outranks a higher one; T0 is highest.
@@ -82,7 +83,10 @@ type Claim struct {
 	Supersedes string `json:"supersedes"`
 }
 
-const schemaVersion = 1
+// schemaVersion 2 added the traces table and its FTS5 index (PRODUCT.md
+// §2.7). An older database is not migrated: the Ledger is derived, so it is
+// rebuilt.
+const schemaVersion = 2
 
 const schemaSQL = `
 CREATE TABLE entries(
@@ -95,7 +99,8 @@ CREATE TABLE lanes(
   capsule TEXT PRIMARY KEY, bench TEXT NOT NULL, cell TEXT NOT NULL, k INTEGER NOT NULL, model TEXT NOT NULL,
   harness TEXT NOT NULL, effort TEXT NOT NULL, context_policy TEXT NOT NULL, pass_rate REAL NOT NULL,
   wall_ms INTEGER NOT NULL, cost_usd REAL);
-PRAGMA user_version = 1;
+` + traceSchemaSQL + `
+PRAGMA user_version = 2;
 `
 
 // Ledger is an open database.
@@ -165,6 +170,9 @@ type Source struct {
 	Repo    string         // name recorded on T0 entries
 	RepoDir string         // Git work tree; "" skips T0
 	Store   objstore.Store // nil skips Capsules
+	// Gate screens trace text before it enters the index; nil means the
+	// built-in secret rules.
+	Gate *secretscan.Scanner
 }
 
 // Stats reports what an index pass did.
@@ -175,6 +183,7 @@ type Stats struct {
 	Rejected   int `json:"capsules_rejected"` // failed verification; not indexed
 	EntryCount int `json:"entries"`
 	LaneCount  int `json:"lanes"`
+	TraceCount int `json:"traces"`
 }
 
 // Rebuild drops the database and replays both sources.
@@ -210,7 +219,7 @@ func (l *Ledger) Index(ctx context.Context, src Source) (Stats, error) {
 		}
 	}
 	if src.Store != nil {
-		if err := indexCapsules(ctx, tx, src.Store, &st); err != nil {
+		if err := indexCapsules(ctx, tx, src.Store, src.Gate, &st); err != nil {
 			return st, err
 		}
 	}
@@ -218,6 +227,9 @@ func (l *Ledger) Index(ctx context.Context, src Source) (Stats, error) {
 		return st, err
 	}
 	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM lanes").Scan(&st.LaneCount); err != nil {
+		return st, err
+	}
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM traces").Scan(&st.TraceCount); err != nil {
 		return st, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -344,7 +356,7 @@ func deleteEntry(ctx context.Context, tx *sql.Tx, id string) error {
 	return err
 }
 
-func indexCapsules(ctx context.Context, tx *sql.Tx, store objstore.Store, st *Stats) error {
+func indexCapsules(ctx context.Context, tx *sql.Tx, store objstore.Store, gate *secretscan.Scanner, st *Stats) error {
 	addrs, err := capsule.List(ctx, store)
 	if err != nil {
 		return err
@@ -380,12 +392,21 @@ func indexCapsules(ctx context.Context, tx *sql.Tx, store objstore.Store, st *St
 			st.Rejected++
 			continue
 		}
+		trace, records, err := DeriveTrace(l, gate)
+		if err != nil {
+			st.Rejected++
+			continue
+		}
+		screenEntries(gate, entries)
 		// One Capsule's rows go in atomically; a Capsule whose rows cannot be
 		// inserted is rejected alone and never takes the index down with it.
 		if _, err := tx.ExecContext(ctx, "SAVEPOINT capsule"); err != nil {
 			return fmt.Errorf("ledger insert failed")
 		}
 		err = insertCapsule(ctx, tx, entries, lane)
+		if err == nil {
+			err = insertTrace(ctx, tx, trace, records)
+		}
 		if err != nil {
 			if _, rerr := tx.ExecContext(ctx, "ROLLBACK TO capsule"); rerr != nil {
 				return fmt.Errorf("ledger insert failed")
@@ -599,6 +620,24 @@ func (l *Ledger) Dump(ctx context.Context, w io.Writer) error {
 			return err
 		}
 	}
+	traces, err := l.Traces(ctx)
+	if err != nil {
+		return err
+	}
+	for _, t := range traces {
+		if err := dumpLine(w, "traces", t); err != nil {
+			return err
+		}
+	}
+	records, err := l.traceRecords(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		if err := dumpLine(w, "trace_records", r); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -640,6 +679,7 @@ type Status struct {
 	Tiers    map[string]int `json:"tiers"`
 	Capsules int            `json:"capsules"`
 	Lanes    int            `json:"lanes"`
+	Traces   int            `json:"traces"`
 	Digest   string         `json:"digest"` // sha256 of the canonical dump
 }
 
@@ -665,6 +705,9 @@ func (l *Ledger) Status(ctx context.Context) (Status, error) {
 		return st, err
 	}
 	if err := l.db.QueryRowContext(ctx, "SELECT count(*) FROM lanes").Scan(&st.Lanes); err != nil {
+		return st, err
+	}
+	if err := l.db.QueryRowContext(ctx, "SELECT count(*) FROM traces").Scan(&st.Traces); err != nil {
 		return st, err
 	}
 	h := sha256.New()

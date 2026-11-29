@@ -72,6 +72,99 @@ type Metrics struct {
 	WallMS  int64    `json:"wall_ms"`
 	Usage   *Usage   `json:"usage"`
 	CostUSD *float64 `json:"cost_usd"`
+	// Timing and Scope are absent from Capsules sealed before lanes measured
+	// their phases (PRODUCT.md §2.7).
+	Timing *Timing `json:"timing,omitempty"`
+	Scope  *Scope  `json:"scope,omitempty"`
+}
+
+// Timing is where a lane's wall clock went, in integer milliseconds. The
+// five phases are measured at four boundaries of one clock, so they sum to
+// total_ms exactly:
+//
+//	queued   the work was requested → the lane began provisioning
+//	boot     provisioning the sandbox → the harness is about to start
+//	execute  the harness
+//	verify   the verifier, and reading its verdicts
+//	collect  the diff, the Ring-0 check, usage → the Capsule is sealed
+//
+// BudgetMS is the wall time the lane's Scope allows; Anomaly is set when
+// TotalMS exceeds it, and Dominant names the longest phase either way.
+type Timing struct {
+	QueuedMS  int64  `json:"queued_ms"`
+	BootMS    int64  `json:"boot_ms"`
+	ExecuteMS int64  `json:"execute_ms"`
+	VerifyMS  int64  `json:"verify_ms"`
+	CollectMS int64  `json:"collect_ms"`
+	TotalMS   int64  `json:"total_ms"`
+	BudgetMS  int64  `json:"budget_ms"`
+	Anomaly   bool   `json:"anomaly"`
+	Dominant  string `json:"dominant"`
+}
+
+// Phases lists the phase names in the order they happen.
+var Phases = []string{"queued", "boot", "execute", "verify", "collect"}
+
+// Phase returns one phase's duration by name; "total" is the sum. ok is
+// false for a name that is neither.
+func (t Timing) Phase(name string) (ms int64, ok bool) {
+	switch name {
+	case "queued":
+		return t.QueuedMS, true
+	case "boot":
+		return t.BootMS, true
+	case "execute":
+		return t.ExecuteMS, true
+	case "verify":
+		return t.VerifyMS, true
+	case "collect":
+		return t.CollectMS, true
+	case "total":
+		return t.TotalMS, true
+	}
+	return 0, false
+}
+
+// Judge fills TotalMS, BudgetMS, Anomaly, and Dominant from the phases, the
+// lane's scope, and the budget: baseMS of wall time before any change, plus
+// perLineMS for every changed line. A lane that took longer than its scope
+// allows is an anomaly; nothing is estimated and nothing is averaged.
+func (t Timing) Judge(scope Scope, baseMS, perLineMS int64) Timing {
+	t.TotalMS = t.QueuedMS + t.BootMS + t.ExecuteMS + t.VerifyMS + t.CollectMS
+	t.BudgetMS = baseMS + perLineMS*int64(scope.Lines)
+	t.Anomaly = t.TotalMS > t.BudgetMS
+	t.Dominant = Phases[0]
+	longest := int64(-1)
+	for _, name := range Phases {
+		if ms, _ := t.Phase(name); ms > longest {
+			longest, t.Dominant = ms, name
+		}
+	}
+	return t
+}
+
+// Scope is how much a lane changed: the files its diff touches and the
+// lines it adds or deletes. A binary change counts as a file with no lines.
+type Scope struct {
+	Files int `json:"files"`
+	Lines int `json:"lines"`
+}
+
+// DiffScope measures a git-format diff.
+func DiffScope(diff []byte) Scope {
+	s := Scope{Files: len(TouchedPaths(diff))}
+	inHunk := false
+	for _, line := range strings.Split(string(diff), "\n") {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			inHunk = false
+		case strings.HasPrefix(line, "@@ "):
+			inHunk = true
+		case inHunk && (strings.HasPrefix(line, "+") || strings.HasPrefix(line, "-")):
+			s.Lines++
+		}
+	}
+	return s
 }
 
 // Usage is harness-reported token usage.
@@ -219,6 +312,12 @@ func Pack(dir string, meta Meta) (Address, error) {
 	if err != nil {
 		return "", err
 	}
+	return writeManifest(dir, meta, members)
+}
+
+// writeManifest writes the canonical capsule.json for members (sorted by
+// path) and meta, and returns the Capsule's address.
+func writeManifest(dir string, meta Meta, members []Member) (Address, error) {
 	tagSet := map[string]bool{}
 	for _, t := range meta.Tags {
 		if t = strings.TrimSpace(t); t != "" {
