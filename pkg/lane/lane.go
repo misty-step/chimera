@@ -180,6 +180,8 @@ func (e Event) Text() string {
 
 // SearchText is what a trace search matches for this record: every word a
 // reader could want to find it by, and nothing that is only bookkeeping.
+// Bookkeeping records still have a row in the index, with no text, so the
+// index holds one row per trace record (PRODUCT.md §2.3).
 func (e Event) SearchText() string {
 	switch e.Event {
 	case "start", "end", "phase":
@@ -451,7 +453,7 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		return nil, fmt.Errorf("runner %s: %w", runner.Name(), err)
 	}
 	rec := &recorder{checkpoint: checkpoint}
-	rec.add(Event{Event: "start", BaseSHA: spec.BaseSHA, Tree: tree})
+	rec.add(Event{Event: "start", Step: "lane", BaseSHA: spec.BaseSHA, Tree: tree})
 
 	prompt := strings.TrimSpace(spec.Lane.Prompt + "\n\n" + spec.Brief)
 	if err := ws.Put(ctx, "prompt.md", []byte(prompt+"\n")); err != nil {
@@ -459,7 +461,8 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	}
 	if !spec.VerifyOnly && prompt != "" {
 		// The prompt is evidence: what the harness was asked, word for word.
-		rec.add(Event{Event: "prompt", Step: "lane", Body: bound(prompt)})
+		// The field bound is for what a harness reports, not for this.
+		rec.add(Event{Event: "prompt", Step: "lane", Body: strings.ToValidUTF8(prompt, "�")})
 	}
 	v := vars{
 		PromptFile: ws.OutDir() + "/prompt.md", OutDir: ws.OutDir(), Workspace: ws.Dir(),
@@ -503,9 +506,12 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	}
 
 	var verdicts []capsule.Verdict
-	addVerdict := func(vd capsule.Verdict) {
+	// addVerdict records one verdict as the step that produced it: the
+	// verifier for what its verdicts.json says, the lane for what Chimera
+	// judged itself (a timeout, a missing verdicts.json, Ring-0).
+	addVerdict := func(step string, vd capsule.Verdict) {
 		pass := vd.Pass
-		seq := rec.add(Event{Event: "verdict", ID: vd.ID, Criterion: vd.Criterion, Pass: &pass})
+		seq := rec.add(Event{Event: "verdict", Step: step, ID: vd.ID, Criterion: vd.Criterion, Pass: &pass})
 		if vd.Evidence == "" {
 			vd.Evidence = fmt.Sprintf("transcript:%d", seq)
 		}
@@ -545,10 +551,10 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	}
 	switch {
 	case hres.TimedOut:
-		addVerdict(capsule.Verdict{ID: "harness", Criterion: "harness completes within its timeout", Pass: false,
+		addVerdict("lane", capsule.Verdict{ID: "harness", Criterion: "harness completes within its timeout", Pass: false,
 			Evidence: fmt.Sprintf("timed out after %s", spec.Harness.Timeout)})
 	case hres.Err != "":
-		addVerdict(capsule.Verdict{ID: "harness", Criterion: "harness starts", Pass: false, Evidence: hres.Err})
+		addVerdict("lane", capsule.Verdict{ID: "harness", Criterion: "harness starts", Pass: false, Evidence: hres.Err})
 	}
 
 	// Verifier: run after the harness, whatever the harness did.
@@ -572,22 +578,22 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	switch {
 	case vres.TimedOut:
 		// A verifier that exceeds its timeout fails, whatever it wrote.
-		addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier completes within its timeout", Pass: false,
+		addVerdict("lane", capsule.Verdict{ID: "verifier", Criterion: "verifier completes within its timeout", Pass: false,
 			Evidence: fmt.Sprintf("timed out after %s", spec.Verifier.Timeout)})
 	case vres.Err != "":
-		addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier starts", Pass: false, Evidence: vres.Err})
+		addVerdict("lane", capsule.Verdict{ID: "verifier", Criterion: "verifier starts", Pass: false, Evidence: vres.Err})
 	case rerr == nil:
 		var vs []capsule.Verdict
 		if json.Unmarshal(written, &vs) != nil || len(vs) == 0 {
-			addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier writes a valid verdicts.json", Pass: false, Evidence: "verdicts.json is malformed or empty"})
+			addVerdict("lane", capsule.Verdict{ID: "verifier", Criterion: "verifier writes a valid verdicts.json", Pass: false, Evidence: "verdicts.json is malformed or empty"})
 			break
 		}
 		for _, vd := range vs {
 			if strings.TrimSpace(vd.ID) == "" || strings.TrimSpace(vd.Criterion) == "" {
-				addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier writes a valid verdicts.json", Pass: false, Evidence: "a verdict lacks id or criterion"})
+				addVerdict("lane", capsule.Verdict{ID: "verifier", Criterion: "verifier writes a valid verdicts.json", Pass: false, Evidence: "a verdict lacks id or criterion"})
 				continue
 			}
-			addVerdict(vd)
+			addVerdict("verifier", vd)
 		}
 	case errors.Is(rerr, fs.ErrNotExist):
 		// No verdicts.json: the exit code becomes a single criterion.
@@ -595,9 +601,9 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		if !vd.Pass {
 			vd.Evidence = fmt.Sprintf("exit %d: %s", vres.ExitCode, lastLine(vres.Output))
 		}
-		addVerdict(vd)
+		addVerdict("lane", vd)
 	default:
-		addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verdicts.json is readable", Pass: false, Evidence: "cannot read verdicts.json"})
+		addVerdict("lane", capsule.Verdict{ID: "verifier", Criterion: "verdicts.json is readable", Pass: false, Evidence: "cannot read verdicts.json"})
 	}
 	if raw, err := ws.Read(ctx, TraceFile); err == nil {
 		rec.ingest("verifier", raw, traced)
@@ -633,7 +639,7 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		}
 		sort.Strings(touched)
 		if len(touched) > 0 {
-			addVerdict(capsule.Verdict{ID: "ring0", Criterion: "lane leaves Ring-0 paths unchanged", Pass: false, Evidence: "changed: " + strings.Join(touched, ", ")})
+			addVerdict("lane", capsule.Verdict{ID: "ring0", Criterion: "lane leaves Ring-0 paths unchanged", Pass: false, Evidence: "changed: " + strings.Join(touched, ", ")})
 		}
 	}
 
@@ -719,7 +725,7 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		ms, _ := timing.Phase(name)
 		rec.add(Event{Event: "phase", Step: "lane", Name: name, WallMS: &ms})
 	}
-	rec.add(Event{Event: "end"})
+	rec.add(Event{Event: "end", Step: "lane"})
 
 	mjson, _ := json.MarshalIndent(metrics, "", "  ")
 	if err = sealer.Append(capsule.MemberTranscript, capsule.Zstd(encode(rec.events[body:]))); err != nil {

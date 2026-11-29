@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"chimera/pkg/inlet"
+	"chimera/pkg/lane"
 	"chimera/pkg/secretscan"
 )
 
@@ -87,22 +88,32 @@ func (s *apiServer) fail(w http.ResponseWriter, status, code int, command, messa
 	w.Write(encode(errorJSON{Schema: "chimera.error/v1", Code: code, Command: command, Message: message, Findings: []any{}}))
 }
 
-// guard decides who may reach the command endpoints. With a token, its
-// bearer. Without one the listener is loopback, and a request must also name
-// a loopback host, so a page that rebinds a hostname to 127.0.0.1 is refused.
-// A request a browser sent from another origin is refused either way.
-func (s *apiServer) guard(w http.ResponseWriter, r *http.Request) bool {
+// sameSite refuses what no request may carry, token or not, /healthz
+// included (DESIGN.md §1.6): another origin's Origin, and, without a token, a
+// Host that is not loopback — the name a rebinding page would arrive under.
+func (s *apiServer) sameSite(w http.ResponseWriter, r *http.Request) bool {
 	if origin := r.Header.Get("Origin"); origin != "" {
 		if u, err := url.Parse(origin); err != nil || u.Host != r.Host {
 			s.fail(w, http.StatusForbidden, ExitError, "", "serve: cross-origin request refused; nothing was attempted")
 			return false
 		}
 	}
+	if s.token == "" && !loopbackHost(r.Host) {
+		s.fail(w, http.StatusForbidden, ExitError, "", "serve: host is not loopback; nothing was attempted")
+		return false
+	}
+	return true
+}
+
+// guard decides who may reach the command endpoints. With a token, its
+// bearer. Without one the listener is loopback, and a request must also name
+// a loopback host, so a page that rebinds a hostname to 127.0.0.1 is refused.
+// A request a browser sent from another origin is refused either way.
+func (s *apiServer) guard(w http.ResponseWriter, r *http.Request) bool {
+	if !s.sameSite(w, r) {
+		return false
+	}
 	if s.token == "" {
-		if !loopbackHost(r.Host) {
-			s.fail(w, http.StatusForbidden, ExitError, "", "serve: host is not loopback; nothing was attempted")
-			return false
-		}
 		return true
 	}
 	got := ""
@@ -201,8 +212,9 @@ func (s *apiServer) dispatch(w http.ResponseWriter, r *http.Request) {
 
 // health is GET /healthz: runtime status and the release actually running,
 // read from the binary's own build information. It needs no token, so that a
-// probe can reach it, and says nothing a caller could not learn from that.
-func (s *apiServer) health(w http.ResponseWriter, _ *http.Request) {
+// probe can reach it, and says nothing a caller could not learn from that;
+// the Origin and Host rules hold for it as for every other request.
+func (s *apiServer) health(w http.ResponseWriter, r *http.Request) {
 	// The release is whatever this binary was built from: readVersion reads
 	// debug.ReadBuildInfo (module version, vcs.revision, vcs.modified).
 	v := readVersion()
@@ -223,6 +235,9 @@ func (s *apiServer) health(w http.ResponseWriter, _ *http.Request) {
 		Inlet    bool   `json:"inlet"`
 		UptimeMS int64  `json:"uptime_ms"`
 	}{"chimera.health/v1", "ok", v.Version, v.Revision, v.Modified, v.Go, exposed, s.inlet != nil, time.Since(s.started).Milliseconds()})
+	if !s.sameSite(w, r) {
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(body)
 }
@@ -395,6 +410,14 @@ func (s *apiServer) command(w http.ResponseWriter, r *http.Request, path string)
 	// The request's context is the command's: a caller that hangs up cancels
 	// the work, exactly as an interrupt does at a terminal.
 	code := Run(r.Context(), Invocation{Args: args, Env: s.inv.Env, Dir: s.inv.Dir, Stdout: &out, Stderr: &errb, Requested: requested})
+	if out.Len() == 0 && code == ExitOK {
+		// An empty stream (ledger dump of an empty Ledger) is an answer: the
+		// command's --json, byte for byte, is no bytes at all.
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("X-Chimera-Exit", strconv.Itoa(code))
+		w.WriteHeader(httpStatus[code])
+		return
+	}
 	if out.Len() == 0 {
 		// Every command answers --json with an object; if one ever does not,
 		// the exit code still has to reach the caller as data.
@@ -567,7 +590,9 @@ func runServe(c *ctx) error {
 	case <-c.Done():
 		// Interrupted: stop accepting. Running commands have seen the cancel
 		// through their request contexts; wait for them to tear down.
-		shut, cancel := context.WithTimeout(context.WithoutCancel(c), 30*time.Second)
+		// The wait outlasts the longest sandbox teardown, so that no
+		// sandbox is left running when the server exits.
+		shut, cancel := context.WithTimeout(context.WithoutCancel(c), lane.TeardownTimeout+time.Minute)
 		defer cancel()
 		srv.Shutdown(shut)
 	}

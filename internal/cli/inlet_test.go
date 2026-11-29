@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -187,6 +188,25 @@ func TestM3_1_AnUnconfiguredInletRefusesToStart(t *testing.T) {
 	s := run(t, repo, nil, "serve", "--addr", "127.0.0.1:0", "--config", half)
 	if s.code != ExitUsage || !strings.Contains(s.stderr, "serve: inlet: inlet.audience: not configured") {
 		t.Fatalf("%+v", s)
+	}
+	// Half of one with no verifier at all — the repo, its origins, its
+	// branch — is still half of one, not an absent block.
+	for _, body := range []string{
+		"inlet:\n  repo: acme/widget\n  allowed_origins: [\"https://app.example.com\"]\n  folio_branch: chimera/folio\n  token_cookie: edge\n",
+		"inlet:\n  repo: acme/widget\n",
+		"inlet:\n  daily_cap: 5\n",
+	} {
+		// Bounded: a server that wrongly starts is stopped and fails the
+		// test instead of holding it open.
+		bounded, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		var out, errb bytes.Buffer
+		code := Run(bounded, Invocation{Args: []string{"serve", "--addr", "127.0.0.1:0", "--config", writeConfig(t, body)}, Dir: repo,
+			Stdout: &out, Stderr: &errb, Env: func(k string) string { return map[string]string{"HOME": t.TempDir()}[k] }})
+		cancel()
+		s := result{code, out.String(), errb.String()}
+		if s.code != ExitUsage || !strings.Contains(s.stderr, "serve: inlet: inlet.") || !strings.Contains(s.stderr, ": not configured") || strings.Contains(s.stderr, "listening") {
+			t.Fatalf("%q: %+v", body, s)
+		}
 	}
 }
 

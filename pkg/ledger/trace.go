@@ -170,10 +170,9 @@ func DeriveTrace(l *capsule.Local, gate *secretscan.Scanner) (*Trace, []TraceRec
 		if json.Unmarshal([]byte(line), &ev) != nil || ev.Event == "" {
 			continue
 		}
+		// One row per trace record (PRODUCT.md §2.3); bookkeeping (start,
+		// end, a phase, an exit) has a row with no text, so no word finds it.
 		text := strings.TrimSpace(ev.SearchText())
-		if text == "" {
-			continue
-		}
 		seq := ev.Seq
 		if seq <= 0 {
 			seq = i + 1
@@ -286,6 +285,9 @@ func (l *Ledger) SearchTraces(ctx context.Context, q TraceQuery) (*TraceResult, 
 	}
 	if q.Kind != "" {
 		recordWhere, recordArgs = append(recordWhere, "trace_fts.kind = ?"), append(recordArgs, q.Kind)
+	}
+	if len(recordWhere) > 0 {
+		recordWhere = append(recordWhere, "trace_fts.text != ''") // a bookkeeping row is never a match
 	}
 	if q.Repo != "" {
 		runWhere, runArgs = append(runWhere, "t.repo = ?"), append(runArgs, q.Repo)

@@ -194,7 +194,7 @@ func TestM3_3_TrailSearchAndShowEndToEnd(t *testing.T) {
 	for _, e := range show.Records {
 		kinds[e.Event+"/"+e.Step]++
 	}
-	for kind, want := range map[string]int{"prompt/lane": 0, "prompt/harness": 1, "tool/harness": 1, "decision/harness": 1, "artifact/harness": 1, "artifact/lane": 3, "phase/lane": 5, "verdict/": 1} {
+	for kind, want := range map[string]int{"prompt/lane": 0, "prompt/harness": 1, "tool/harness": 1, "decision/harness": 1, "artifact/harness": 1, "artifact/lane": 3, "phase/lane": 5, "verdict/verifier": 1, "start/lane": 1, "end/lane": 1, "verdict/": 0, "start/": 0, "end/": 0} {
 		if kinds[kind] != want {
 			t.Errorf("%s: %d records, want %d (%v)", kind, kinds[kind], want, kinds)
 		}

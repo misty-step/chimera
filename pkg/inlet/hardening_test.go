@@ -371,6 +371,13 @@ func TestM2_3_FolioCommitsCarryBothTrailersAndAVerifiableCapsule(t *testing.T) {
 		if strings.Contains(strings.ToLower(string(transcript)), testOwner) {
 			t.Error("transcript names the owner")
 		}
+		// Every record names the step that produced it (PRODUCT.md §2.7).
+		for _, line := range strings.Split(strings.TrimSpace(string(transcript)), "\n") {
+			var rec struct{ Event, Step string }
+			if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.Event == "" || rec.Step != "inlet" {
+				t.Errorf("transcript record without its step: %s", line)
+			}
+		}
 		// diff.patch is the commit's change against its diff base, and touches the Folio only.
 		for _, touched := range capsule.TouchedPaths(c.Members[capsule.MemberDiff]) {
 			if !InFence(touched.Path) {

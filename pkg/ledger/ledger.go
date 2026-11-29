@@ -641,8 +641,12 @@ func (l *Ledger) Dump(ctx context.Context, w io.Writer) error {
 	return nil
 }
 
+// DumpSchema names every line of the canonical dump: a stream whose lines are
+// objects, each with a schema like every other answer (DESIGN.md §1.2).
+const DumpSchema = "chimera.ledger.dump/v1"
+
 func dumpLine(w io.Writer, table string, row any) error {
-	raw, err := capsule.Canonical(map[string]any{"table": table, "row": row})
+	raw, err := capsule.Canonical(map[string]any{"schema": DumpSchema, "table": table, "row": row})
 	if err != nil {
 		return err
 	}
