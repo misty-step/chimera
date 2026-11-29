@@ -77,6 +77,9 @@ func (c *ctx) laneDeps(cfg *config.Config, store objstore.Store, root, repo stri
 		Progress: func(cell lane.Cell, k, total int) {
 			c.progress("lane: cell %s  %s  k=%d/%d", cell.Hash(), laneLine(cell.Lane), k, total)
 		},
+		// The wait a lane is charged with starts when the command was given.
+		QueuedAt: c.started,
+		Budget:   lane.Budget{Base: duration(cfg.Timing.Budget, 0), PerLine: duration(cfg.Timing.PerLine, 0)},
 	}
 	if len(globs) > 0 {
 		deps.Ring0 = func(p string) bool { return matchAny(globs, p) }
@@ -89,7 +92,7 @@ func (c *ctx) laneDeps(cfg *config.Config, store objstore.Store, root, repo stri
 				return err
 			}
 			defer l.Close()
-			_, err = l.Index(ctx, ledger.Source{Repo: repo, RepoDir: root, Store: store})
+			_, err = l.Index(ctx, ledger.Source{Repo: repo, RepoDir: root, Store: store, Gate: scanner})
 			return err
 		}
 		deps.Scent = func(ctx context.Context, cell lane.Cell) string {
@@ -146,6 +149,8 @@ type runResult struct {
 	Tree       string             `json:"tree"`
 	Lane       capsule.LaneConfig `json:"lane"`
 	WallMS     int64              `json:"wall_ms"`
+	Timing     *capsule.Timing    `json:"timing,omitempty"`
+	Scope      *capsule.Scope     `json:"scope,omitempty"`
 	CostUSD    *float64           `json:"cost_usd"`
 	Pass       bool               `json:"pass"`
 	Verdicts   []capsule.Verdict  `json:"verdicts"`
@@ -234,7 +239,7 @@ func runRun(c *ctx) error {
 		return &cliError{code: ExitError, object: "lane " + name, msg: lower(lr.Error), next: "no capsule recorded"}
 	}
 	res := runResult{Schema: "chimera.run/v1", Capsule: lr.Capsule, Intent: intent, Checkpoint: lr.Checkpoint, Repo: repo, BaseSHA: base,
-		Tree: lr.Tree, Lane: plan.Cells[0].Lane, WallMS: lr.WallMS, CostUSD: lr.CostUSD, Pass: lr.Pass, Verdicts: lr.Verdicts,
+		Tree: lr.Tree, Lane: plan.Cells[0].Lane, WallMS: lr.WallMS, Timing: lr.Timing, Scope: lr.Scope, CostUSD: lr.CostUSD, Pass: lr.Pass, Verdicts: lr.Verdicts,
 		Trailers: map[string]string{gitx.TrailerIntent: intent, gitx.TrailerCapsule: lr.Capsule}}
 
 	var applyErr error
@@ -265,6 +270,9 @@ func runRun(c *ctx) error {
 			{"CAPSULE", short(res.Capsule)}, {"INTENT", short(intent)}, {"CHECKPOINT", lr.Checkpoint}, {"REPO", dash(repo)},
 			{"BASE", abbrev(base)}, {"LANE", laneLine(res.Lane)}, {"WALL", lane.FormatDuration(lr.WallMS)}, {"COST", lane.FormatCost(lr.CostUSD)},
 			{"VERDICT", fmt.Sprintf("%s  %d/%d criteria", passWord(lr.Pass), passed, len(lr.Verdicts))},
+		}
+		if lr.Timing != nil {
+			rows = append(rows, []string{"TIMING", timingLine(*lr.Timing)})
 		}
 		if res.Commit != "" {
 			rows = append(rows, []string{"COMMIT", abbrev(res.Commit)})

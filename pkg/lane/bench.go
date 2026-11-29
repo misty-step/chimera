@@ -187,6 +187,11 @@ type Deps struct {
 	Now   func() time.Time
 	// Progress is called before each lane; nil means silent.
 	Progress func(cell Cell, k, total int)
+	// Budget is the wall time a lane's scope allows; zero means the defaults.
+	Budget Budget
+	// QueuedAt is when the work was requested, when that was before Run was
+	// called (a change waiting in the landing queue); zero means now.
+	QueuedAt time.Time
 }
 
 // LaneReport is one lane of a cell.
@@ -198,6 +203,8 @@ type LaneReport struct {
 	Warning    string            `json:"warning,omitempty"`
 	Pass       bool              `json:"pass"`
 	WallMS     int64             `json:"wall_ms"`
+	Timing     *capsule.Timing   `json:"timing,omitempty"`
+	Scope      *capsule.Scope    `json:"scope,omitempty"`
 	CostUSD    *float64          `json:"cost_usd"`
 	BaseSHA    string            `json:"base_sha"`
 	Tree       string            `json:"tree"`
@@ -251,6 +258,16 @@ func Run(ctx context.Context, plan Plan, deps Deps) (*Report, error) {
 		return nil, fmt.Errorf("K must be at least 1")
 	}
 	rep := &Report{Schema: "chimera.bench/v1", Bench: plan.ID, K: plan.K}
+	// Lanes run one after another: every lane after the first waits for the
+	// ones before it, and that wait is its queued phase.
+	queued := deps.QueuedAt
+	if queued.IsZero() {
+		if deps.Now != nil {
+			queued = deps.Now()
+		} else {
+			queued = time.Now()
+		}
+	}
 	for _, cell := range plan.Cells {
 		cr := CellReport{Fixture: cell.Fixture.Name, Cell: cell.Hash(), Intent: cell.Fixture.Intent, Repo: cell.Fixture.Repo, Lane: cell.Lane, K: plan.K}
 		runner, rerr := deps.Runner(cell.Lane.Runner)
@@ -278,6 +295,7 @@ func Run(ctx context.Context, plan Plan, deps Deps) (*Report, error) {
 				Intent: cell.Fixture.Intent, Repo: cell.Fixture.Repo, RepoDir: cell.Fixture.RepoDir, BaseSHA: cell.Fixture.BaseSHA,
 				Lane: cell.Lane, Brief: cell.Fixture.Brief, Harness: cell.Harness, Verifier: cell.Fixture.Verifier,
 				Tags: tags, Env: deps.Env, Ring0: deps.Ring0, Price: cell.Price, Now: deps.Now, VerifyOnly: cell.VerifyOnly,
+				QueuedAt: queued, Budget: deps.Budget,
 			}
 			if deps.Scent != nil && strings.HasPrefix(cell.Lane.ContextPolicy, "push") {
 				spec.Scent = deps.Scent(ctx, cell)
@@ -293,6 +311,7 @@ func Run(ctx context.Context, plan Plan, deps Deps) (*Report, error) {
 			}
 			lr.Checkpoint, lr.Tree, lr.Verdicts, lr.Pass = res.Checkpoint, res.Tree, res.Verdicts, res.Passed()
 			lr.WallMS, lr.CostUSD, lr.Transcript, lr.Diff = res.Metrics.WallMS, res.Metrics.CostUSD, res.Transcript, res.Diff
+			lr.Timing, lr.Scope = res.Metrics.Timing, res.Metrics.Scope
 			lr.Warning = res.Warning
 			if err := deps.Push(ctx, res.Dir); err != nil {
 				lr.Error = err.Error()

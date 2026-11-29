@@ -211,7 +211,8 @@ func (c CommandClassifier) Classify(ctx context.Context, nit Nit, folio FolioSna
 	cmd.Stdout, cmd.Stderr = &out, io.Discard
 	// The classifier needs none of Chimera's own secrets.
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "CHIMERA_S3_") && !strings.HasPrefix(kv, "CHIMERA_FORGE_") {
+		if !strings.HasPrefix(kv, "CHIMERA_S3_") && !strings.HasPrefix(kv, "CHIMERA_FORGE_") && !strings.HasPrefix(kv, "CHIMERA_SERVE_") &&
+			!strings.HasPrefix(kv, "CHIMERA_INLET_TOKEN") && !strings.HasPrefix(kv, "CHIMERA_SENTRY_") {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}

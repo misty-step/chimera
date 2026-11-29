@@ -142,6 +142,13 @@ func ring0Root(c *ctx) (string, error) {
 	return root, nil
 }
 
+type lockResult struct {
+	Schema string `json:"schema"`
+	Path   string `json:"path"`
+	Files  int    `json:"files"`
+	Globs  int    `json:"globs"`
+}
+
 func runRing0Lock(c *ctx) error {
 	cfg, err := c.loadConfig()
 	if err != nil {
@@ -170,6 +177,11 @@ func runRing0Lock(c *ctx) error {
 	if err := os.Rename(tmp, lockAbs); err != nil {
 		os.Remove(tmp)
 		return &cliError{code: ExitError, object: LockPath, msg: "cannot write", next: "lock not written"}
+	}
+	if c.json {
+		if err := c.emitJSON(lockResult{Schema: "chimera.ring0.lock/v1", Path: LockPath, Files: len(hashes), Globs: len(globs)}); err != nil {
+			return err
+		}
 	}
 	c.info("ring0 lock: wrote %s  %d files, %d globs; commit it with owner approval", LockPath, len(hashes), len(globs))
 	return nil

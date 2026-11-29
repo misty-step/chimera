@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"chimera/pkg/config"
 )
@@ -33,6 +34,9 @@ type Invocation struct {
 	Dir    string // working directory; "" means the process cwd
 	Stdout io.Writer
 	Stderr io.Writer
+	// Requested is when the work was asked for, when that was before Run was
+	// called (a request that waited its turn in 'chimera serve'). Zero means now.
+	Requested time.Time
 }
 
 // OSEnv reads the process environment.
@@ -67,12 +71,17 @@ type command struct {
 	Detail  []string
 	Flags   []flagSpec
 	Run     func(*ctx) error
+	// Reads marks a command that writes nothing — no file, object, ref, or
+	// commit — whatever its flags. Over HTTP such a command also answers GET.
+	Reads bool
+	// Local marks a command that is not an endpoint of 'chimera serve'.
+	Local bool
 }
 
 func (c *command) name() string { return strings.Join(c.Path, " ") }
 
 var (
-	flagJSON   = flagSpec{Long: "json", Help: "emit one JSON object on stdout"}
+	flagJSON   = flagSpec{Long: "json", Help: "emit one JSON object on stdout (JSON lines for a stream)"}
 	flagConfig = flagSpec{Long: "config", Arg: "path", Help: "config file (default ./chimera.yaml, then $XDG_CONFIG_HOME/chimera/chimera.yaml)"}
 	flagQuiet  = flagSpec{Long: "quiet", Short: 'q', Help: "suppress everything but data and errors"}
 	flagHelp   = flagSpec{Long: "help", Short: 'h', Help: "show help"}
@@ -83,7 +92,7 @@ var (
 // commands is the single table that defines every command and its --help.
 var commands = []*command{
 	{
-		Path: []string{"lint", "tenant-leak"}, Args: "[paths…]", MaxArgs: -1,
+		Path: []string{"lint", "tenant-leak"}, Reads: true, Args: "[paths…]", MaxArgs: -1,
 		Summary: "scan for secrets and tenant values",
 		Detail: []string{
 			"Scans tracked files (git ls-files), or the given paths, against the built-in",
@@ -96,7 +105,7 @@ var commands = []*command{
 		Run:   runLintTenantLeak,
 	},
 	{
-		Path: []string{"lint", "observability"}, Args: "[<dir>]", MaxArgs: 1,
+		Path: []string{"lint", "observability"}, Reads: true, Args: "[<dir>]", MaxArgs: 1,
 		Summary: "audit health, telemetry, and client error capture",
 		Detail: []string{
 			"When <dir> (default .) has a web, worker, or HTTP service surface, checks:",
@@ -117,10 +126,11 @@ var commands = []*command{
 			"Hashes every file matching ring0.paths (SHA-256) into .chimera/ring0.lock.",
 			"Changing the lock requires explicit owner approval (PRODUCT.md, Ring-0).",
 		},
-		Run: runRing0Lock,
+		Flags: []flagSpec{flagJSON},
+		Run:   runRing0Lock,
 	},
 	{
-		Path: []string{"ring0", "verify"}, Summary: "exit 1 if any Ring-0 file differs from the lock",
+		Path: []string{"ring0", "verify"}, Reads: true, Summary: "exit 1 if any Ring-0 file differs from the lock",
 		Detail: []string{
 			"Compares Ring-0 files against .chimera/ring0.lock: modified, added, and",
 			"missing files, and ring0.paths globs that differ from the locked set.",
@@ -135,7 +145,7 @@ var commands = []*command{
 			"Hashes every file under <dir> into capsule.json (keys sorted, no whitespace).",
 			"The address is sha256 of those bytes: same members and flags, same address.",
 		},
-		Flags: []flagSpec{flagIntent, flagCheckpoint, flagRepo, flagBaseSHA, flagTag},
+		Flags: []flagSpec{flagIntent, flagCheckpoint, flagRepo, flagBaseSHA, flagTag, flagJSON},
 		Run:   runCapsulePack,
 	},
 	{
@@ -146,7 +156,8 @@ var commands = []*command{
 			"Members upload first and capsule.json last, each with If-None-Match: *,",
 			"each followed by a GET and SHA-256 comparison. Prints the address.",
 		},
-		Run: runCapsulePush,
+		Flags: []flagSpec{flagJSON},
+		Run:   runCapsulePush,
 	},
 	{
 		Path: []string{"capsule", "get"}, Args: "<sha256:hex>", MinArgs: 1, MaxArgs: 1,
@@ -162,14 +173,14 @@ var commands = []*command{
 			"below it, rewriting the linear chain above. Refuses if the capsule is not",
 			"in the store, the commit is pushed, or the chain contains a merge.",
 		},
-		Flags: []flagSpec{flagIntent},
+		Flags: []flagSpec{flagIntent, flagJSON},
 		Run:   runCapsuleAttach,
 	},
 	{
 		Path: []string{"capsule", "write"}, Args: "<dir>", MinArgs: 1, MaxArgs: 1,
 		Summary: "pack then push in one step",
 		Detail:  []string{"Allocates a checkpoint when --checkpoint is omitted. Prints the address."},
-		Flags:   []flagSpec{flagIntent, flagCheckpoint, flagRepo, flagBaseSHA, flagTag},
+		Flags:   []flagSpec{flagIntent, flagCheckpoint, flagRepo, flagBaseSHA, flagTag, flagJSON},
 		Run:     runCapsuleWrite,
 	},
 	{
@@ -179,7 +190,7 @@ var commands = []*command{
 		Run:     runCapsuleGet,
 	},
 	{
-		Path: []string{"capsule", "verify"}, Args: "<sha256:hex|dir>", MinArgs: 1, MaxArgs: 1,
+		Path: []string{"capsule", "verify"}, Reads: true, Args: "<sha256:hex|dir>", MinArgs: 1, MaxArgs: 1,
 		Summary: "check every member hash; write nothing",
 		Detail: []string{
 			"An address is fetched from the store and every member compared with",
@@ -189,7 +200,7 @@ var commands = []*command{
 		Run:   runCapsuleVerify,
 	},
 	{
-		Path: []string{"capsule", "why"}, Args: "<file[:line]>", MinArgs: 1, MaxArgs: 1,
+		Path: []string{"capsule", "why"}, Reads: true, Args: "<file[:line]>", MinArgs: 1, MaxArgs: 1,
 		Summary: "same as 'chimera why'",
 		Flags:   []flagSpec{flagJSON},
 		Run:     runWhy,
@@ -200,11 +211,11 @@ var commands = []*command{
 			"T0 rows follow HEAD (added, replaced, removed); capsules in the store that",
 			"are not yet indexed are fetched, verified, and added. Converges on rebuild.",
 		},
-		Flags: []flagSpec{flagRepo},
+		Flags: []flagSpec{flagRepo, flagJSON},
 		Run:   runLedgerIndex,
 	},
 	{
-		Path: []string{"ledger", "query"}, Args: "<text>", MinArgs: 1, MaxArgs: 1,
+		Path: []string{"ledger", "query"}, Reads: true, Args: "<text>", MinArgs: 1, MaxArgs: 1,
 		Summary: "search; rank tier, then freshness, then BM25",
 		Detail: []string{
 			"Every word must match (FTS5). A lower tier never outranks a higher one.",
@@ -216,28 +227,28 @@ var commands = []*command{
 	{
 		Path: []string{"ledger", "rebuild"}, Summary: "drop the database and replay Git and the object store",
 		Detail: []string{"The Ledger is derived: T0 from the Git tree, everything else from capsules."},
-		Flags:  []flagSpec{flagRepo},
+		Flags:  []flagSpec{flagRepo, flagJSON},
 		Run:    runLedgerRebuild,
 	},
 	{
-		Path: []string{"ledger", "dump"}, Summary: "print every row in canonical form",
+		Path: []string{"ledger", "dump"}, Reads: true, Summary: "print every row in canonical form",
 		Detail: []string{"One canonical JSON object per line; equal dumps mean equal ledgers."},
-		Flags:  []flagSpec{flagCanonical},
+		Flags:  []flagSpec{flagCanonical, flagJSON},
 		Run:    runLedgerDump,
 	},
 	{
-		Path: []string{"ledger", "status"}, Summary: "row counts per tier and the dump digest",
+		Path: []string{"ledger", "status"}, Reads: true, Summary: "row counts per tier and the dump digest",
 		Flags: []flagSpec{flagJSON},
 		Run:   runLedgerStatus,
 	},
 	{
-		Path: []string{"ledger", "preflight"}, Args: "[paths…]", MaxArgs: -1,
+		Path: []string{"ledger", "preflight"}, Reads: true, Args: "[paths…]", MaxArgs: -1,
 		Summary: "same as 'chimera preflight'",
 		Flags:   []flagSpec{flagRepo, flagPaths, flagFailure, flagJSON},
 		Run:     runPreflight,
 	},
 	{
-		Path: []string{"preflight"}, Args: "[paths…]", MaxArgs: -1,
+		Path: []string{"preflight"}, Reads: true, Args: "[paths…]", MaxArgs: -1,
 		Summary: "at most 2048 bytes of scent for target paths",
 		Detail: []string{
 			"Highest-authority, freshest non-superseded entries for the paths, plus any",
@@ -282,7 +293,7 @@ var commands = []*command{
 		Run:   runLandEnqueue,
 	},
 	{
-		Path: []string{"land", "status"}, Args: "[branch]", MaxArgs: 1,
+		Path: []string{"land", "status"}, Reads: true, Args: "[branch]", MaxArgs: 1,
 		Summary: "the queue, the epoch, and what landed or was evicted",
 		Detail: []string{
 			"Without a branch: target head, highest epoch, queued changes in order, and",
@@ -319,7 +330,30 @@ var commands = []*command{
 		Run:   runTrail,
 	},
 	{
-		Path: []string{"why"}, Args: "<file[:line]>", MinArgs: 1, MaxArgs: 1,
+		Path: []string{"trail", "search"}, Args: "[text]", MaxArgs: 1, Reads: true,
+		Summary: "find runs by what their traces say and where their time went",
+		Detail: []string{
+			"Searches the Ledger's index of every run's trace: prompts, tool calls,",
+			"decisions, artifacts, output, verdicts. Each run carries its wall clock:",
+			"queued + boot + execute + verify + collect = total, against its budget.",
+			"Slowest first under --slow-over or --anomalous, else newest first.",
+			"Reads the index only; 'chimera trail show <capsule>' loads one trace.",
+		},
+		Flags: []flagSpec{flagQuery, flagSlowOver, flagPhase, flagAnomalous, flagKind, flagRepo, flagTraceLimit, flagJSON},
+		Run:   runTrailSearch,
+	},
+	{
+		Path: []string{"trail", "show"}, Args: "<sha256:hex>", MinArgs: 1, MaxArgs: 1, Reads: true,
+		Summary: "one run's full trace, fetched and verified from the store",
+		Detail: []string{
+			"Prints the run's timing and scope, then every trace record in order.",
+			"The address may be abbreviated to what 'trail search' printed.",
+		},
+		Flags: []flagSpec{flagKind, flagJSON},
+		Run:   runTrailShow,
+	},
+	{
+		Path: []string{"why"}, Reads: true, Args: "<file[:line]>", MinArgs: 1, MaxArgs: 1,
 		Summary: "git blame → trailers → capsule: intent, lane, verdicts",
 		Detail: []string{
 			"Blames the line (or takes the file's last commit), reads its trailers,",
@@ -331,9 +365,31 @@ var commands = []*command{
 		Run:   runWhy,
 	},
 	{
-		Path: []string{"version"}, Summary: "print module version and VCS revision",
+		Path: []string{"version"}, Summary: "print module version and VCS revision", Reads: true,
 		Flags: []flagSpec{flagJSON},
 		Run:   runVersion,
+	},
+	{
+		Path: []string{"inlet", "nit"}, Summary: "send one nit through the Inlet, as <chimera-nit> would", Local: true,
+		Detail: []string{
+			"Routes the nit exactly as POST /v1/inlet/nit does. With an edge token of an",
+			"owner in CHIMERA_INLET_TOKEN it is classified: a Folio violation becomes a",
+			"task Intent (exit 0); new intent joins the one Folio pull request (exit 3",
+			"until the debounce window has passed). Otherwise it is appended to the",
+			"triage inbox. A refused nit exits 1; a malformed one exits 2.",
+		},
+		Flags: []flagSpec{flagText, flagURL, flagSelector, flagJSON},
+		Run:   runInletNit,
+	},
+	{
+		Path: []string{"inlet", "inbox"}, Summary: "read the triage inbox, newest first", Reads: true,
+		Detail: []string{
+			"Lists what was appended for triage: nits from anyone who is not an owner,",
+			"and owner nits that could not be routed, with the reason. Bodies are",
+			"printed as received and never acted on.",
+		},
+		Flags: []flagSpec{flagDay, flagInbox, flagRepo, flagJSON},
+		Run:   runInletInbox,
 	},
 }
 
@@ -349,6 +405,8 @@ type ctx struct {
 	colorE bool // ANSI allowed on stderr
 	// progressed is set once a progress line has been drawn and not cleared.
 	progressed bool
+	// started is when the invocation began: the moment work was requested.
+	started time.Time
 }
 
 // cliError is a failure with an exit code, rendered per DESIGN.md §1.5.
@@ -383,7 +441,10 @@ func Run(parent context.Context, inv Invocation) int {
 			jsonWanted = true
 		}
 	}
-	c := &ctx{Context: parent, inv: inv, json: jsonWanted, colorE: colorAllowed(inv.Stderr, inv.Env)}
+	c := &ctx{Context: parent, inv: inv, json: jsonWanted, colorE: colorAllowed(inv.Stderr, inv.Env), started: inv.Requested}
+	if c.started.IsZero() {
+		c.started = time.Now()
+	}
 
 	// Global flags may precede the command words (chimera --json version).
 	pre, words, err := splitLeading(inv.Args)
@@ -399,6 +460,11 @@ func Run(parent context.Context, inv Invocation) int {
 		// data on stdout only when asked for; otherwise this is a usage error
 		// rendered like every other error (DESIGN.md §1.5).
 		if containsHelp(pre) || containsHelp(rest) {
+			if c.json {
+				// --help --json: the same table, as data (chimera.help/v1).
+				c.emitJSON(helpData(func(cmd *command) bool { return len(groupPath) == 0 || cmd.Path[0] == groupPath[0] }))
+				return ExitOK
+			}
 			text := helpTop()
 			if len(groupPath) > 0 {
 				text = helpGroup(groupPath)
@@ -417,6 +483,10 @@ func Run(parent context.Context, inv Invocation) int {
 		return c.fail(cmd.name(), err)
 	}
 	if c.flags["help"] == "true" {
+		if c.json {
+			c.emitJSON(helpData(func(other *command) bool { return other == cmd }))
+			return ExitOK
+		}
 		io.WriteString(inv.Stdout, helpCommand(cmd))
 		return ExitOK
 	}

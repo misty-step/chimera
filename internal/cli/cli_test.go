@@ -409,7 +409,13 @@ func TestM1_1_HelpFitsIn24LinesAndComesFromTable(t *testing.T) {
 				t.Errorf("top help missing %q", c.name())
 			}
 		} else {
-			if !strings.Contains(top, "  "+c.Path[0]+" <verb>") || !strings.Contains(top, c.Path[1]) {
+			// A noun's row lists its verbs. A word that is also a verb on its own
+			// (trail) keeps one row: its summary, then its verbs.
+			row := "  " + c.Path[0] + " <verb>"
+			if commandAt("/v1/"+c.Path[0]) != nil {
+				row = "  " + c.Path[0] + " "
+			}
+			if !strings.Contains(top, row) || !strings.Contains(top, c.Path[1]) {
 				t.Errorf("top help missing %q", c.name())
 			}
 			group := run(t, dir, nil, c.Path[0], "--help").stdout
@@ -427,8 +433,10 @@ func TestM1_1_HelpFitsIn24LinesAndComesFromTable(t *testing.T) {
 }
 
 func TestM1_1_CommandTableFollowsGrammar(t *testing.T) {
-	nouns := map[string]bool{"capsule": true, "ledger": true, "lane": true, "land": true, "lint": true, "ring0": true}
-	verbs := map[string]bool{"run": true, "bench": true, "why": true, "preflight": true, "trail": true, "version": true}
+	// DESIGN.md §1.1. trail is both: a verb on a range, and the noun whose
+	// verbs search and show the traces behind it.
+	nouns := map[string]bool{"capsule": true, "ledger": true, "lane": true, "land": true, "lint": true, "ring0": true, "trail": true, "inlet": true}
+	verbs := map[string]bool{"run": true, "bench": true, "why": true, "preflight": true, "trail": true, "version": true, "serve": true}
 	for _, c := range commands {
 		switch len(c.Path) {
 		case 1:

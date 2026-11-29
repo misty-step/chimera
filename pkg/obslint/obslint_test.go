@@ -236,10 +236,17 @@ func TestM2_4_TestsDependenciesAndBuildOutputAreNotAudited(t *testing.T) {
 	}
 }
 
-func TestM2_4_RepositoryItselfIsNotApplicable(t *testing.T) {
+// Chimera was a pure CLI until 'chimera serve' ([M3-1]) gave it an HTTP
+// service surface. From then on it is held to its own baseline: a health
+// route reporting the running release, and server errors forwarded to a sink
+// whose DSN comes from the environment.
+func TestM2_4_RepositoryItselfPassesAsAService(t *testing.T) {
 	rep := audit(t, filepath.Join("..", ".."), Options{})
-	if rep.Status != StatusNotApplicable || len(rep.Problems) != 0 {
-		t.Fatalf("chimera audits itself as %s: surfaces %+v problems %+v", rep.Status, rep.Surfaces, rep.Problems)
+	if rep.Status != StatusPass || len(rep.Findings) != 0 || len(rep.Problems) != 0 {
+		t.Fatalf("chimera audits itself as %s: surfaces %+v findings %+v problems %+v", rep.Status, rep.Surfaces, rep.Findings, rep.Problems)
+	}
+	if len(rep.Surfaces) != 1 || rep.Surfaces[0].Kind != SurfaceService || rep.Surfaces[0].Path != "internal/cli/serve.go" {
+		t.Fatalf("surfaces: %+v", rep.Surfaces)
 	}
 }
 
