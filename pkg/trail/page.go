@@ -4,14 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"html/template"
-	"io/fs"
-	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 
 	"chimera/folio"
-	"chimera/pkg/lane"
 )
 
 // trailCSS is appended to the reference stylesheet for what a generated
@@ -411,17 +406,9 @@ func BundleFiles(r *Report) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	css, err := fs.ReadFile(folio.Assets, folio.TrailReference+"/trail.css")
+	files, err := folio.BundleBase(html, trailCSS)
 	if err != nil {
-		return nil, fmt.Errorf("reference stylesheet missing from the binary")
-	}
-	files := map[string][]byte{"index.html": html, "trail.css": append(append([]byte{}, css...), []byte(trailCSS)...)}
-	for _, name := range lane.LockedAssets() {
-		data, err := fs.ReadFile(folio.Assets, folio.TrailReference+"/"+name)
-		if err != nil {
-			return nil, fmt.Errorf("reference asset %s missing from the binary", name)
-		}
-		files[name] = data
+		return nil, err
 	}
 	for _, m := range r.Media {
 		data, ok := r.media[m.File]
@@ -443,30 +430,5 @@ func WriteBundle(dir string, r *Report) error {
 	if err != nil {
 		return err
 	}
-	names := make([]string, 0, len(files))
-	for name := range files {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	// A page written over an older one must not keep the older one's proof:
-	// regular files in media/ that this bundle does not hold are removed.
-	if entries, err := os.ReadDir(filepath.Join(dir, "media")); err == nil {
-		for _, e := range entries {
-			if _, keep := files["media/"+e.Name()]; !keep && e.Type().IsRegular() {
-				if err := os.Remove(filepath.Join(dir, "media", e.Name())); err != nil {
-					return fmt.Errorf("cannot remove stale media/%s", e.Name())
-				}
-			}
-		}
-	}
-	for _, name := range names {
-		p := filepath.Join(dir, filepath.FromSlash(name))
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			return fmt.Errorf("cannot create %s", filepath.Dir(name))
-		}
-		if err := os.WriteFile(p, files[name], 0o644); err != nil {
-			return fmt.Errorf("cannot write %s", name)
-		}
-	}
-	return nil
+	return folio.WriteBundle(dir, files, true)
 }

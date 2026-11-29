@@ -4,9 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"html/template"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -29,21 +26,6 @@ p.none { margin: 0; padding: 8px 0; border-bottom: 1px solid var(--rule); font-s
 /* A wide table's scroll container is a keyboard stop: it takes the accent focus ring too (DESIGN.md §2.6). */
 .scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 `
-
-// lockedAssets are copied into every report byte-for-byte.
-var lockedAssets = []string{
-	"favicon.svg",
-	"media/capsule-write.svg",
-	"fonts/OFL.txt",
-	"fonts/ibm-plex-mono-latin-400-normal.woff2",
-	"fonts/ibm-plex-mono-latin-600-normal.woff2",
-	"fonts/ibm-plex-sans-latin-400-normal.woff2",
-	"fonts/ibm-plex-sans-latin-600-normal.woff2",
-}
-
-// LockedAssets returns the names of the Folio assets every report bundle
-// ships byte-for-byte, relative to the bundle root.
-func LockedAssets() []string { return append([]string{}, lockedAssets...) }
 
 // FormatDuration renders milliseconds for humans: 1.42s, 3m07s.
 func FormatDuration(ms int64) string {
@@ -559,26 +541,9 @@ func WritePage(dir string, rep *Report) error {
 	if err != nil {
 		return err
 	}
-	css, err := fs.ReadFile(folio.Assets, folio.TrailReference+"/trail.css")
+	files, err := folio.BundleBase(html, benchCSS)
 	if err != nil {
-		return fmt.Errorf("reference stylesheet missing from the binary")
+		return err
 	}
-	files := map[string][]byte{"index.html": html, "trail.css": append(css, []byte(benchCSS)...)}
-	for _, name := range lockedAssets {
-		data, err := fs.ReadFile(folio.Assets, folio.TrailReference+"/"+name)
-		if err != nil {
-			return fmt.Errorf("reference asset %s missing from the binary", name)
-		}
-		files[name] = data
-	}
-	for name, data := range files {
-		p := filepath.Join(dir, filepath.FromSlash(name))
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			return fmt.Errorf("cannot create %s", filepath.Dir(name))
-		}
-		if err := os.WriteFile(p, data, 0o644); err != nil {
-			return fmt.Errorf("cannot write %s", name)
-		}
-	}
-	return nil
+	return folio.WriteBundle(dir, files, false)
 }
