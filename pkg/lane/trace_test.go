@@ -322,3 +322,48 @@ func TestM3_2_LaterLanesOfABenchAreChargedTheirWait(t *testing.T) {
 		t.Fatalf("first %+v second %+v", first, second)
 	}
 }
+
+// The secret gate is enforced before a Bench keeps what a lane said: a lane
+// whose Capsule the gate refuses keeps no transcript, diff, or verdict words,
+// and the HTML report renders none of it — only that the lane has no proof
+// and why. A clean lane in the same Bench renders as before.
+func TestM3_2_GateRefusedTraceNeverReachesTheBenchReport(t *testing.T) {
+	dir, base := fixture(t)
+	deps, _ := testDeps(t)
+	leak := Command{Timeout: 20 * time.Second, Argv: []string{"sh", "-c",
+		`t="ghp_$(printf %036d 7 | tr 0 a)"; echo "canary-output $t"; printf '{"kind":"tool","name":"env","output":{"TOKEN":"%s"}}\n' "$t" >> "$CHIMERA_TRACE_FILE"`}}
+	clean := Command{Timeout: 20 * time.Second, Argv: []string{"sh", "-c", `echo clean-lane-output`}}
+	rep := mustRun(t, Plan{ID: "leak", K: 1, Cells: []Cell{cell(dir, base, "leaky", leak), cell(dir, base, "clean", clean)}}, deps)
+	l := rep.Cells[0].Lanes[0]
+	if l.Capsule != "" || !strings.Contains(l.Error, "secret gate") {
+		t.Fatalf("%+v", l)
+	}
+	if len(l.Transcript) != 0 || len(l.Diff) != 0 || len(l.Verdicts) != 0 {
+		t.Fatalf("a refused lane kept what it said: %d records, %d diff bytes, %d verdicts", len(l.Transcript), len(l.Diff), len(l.Verdicts))
+	}
+	if ok := rep.Cells[1].Lanes[0]; ok.Capsule == "" || len(ok.Transcript) == 0 {
+		t.Fatalf("clean lane: %+v", ok)
+	}
+	page, err := RenderPage(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(page)
+	for _, banned := range []string{"ghp_", "canary-output"} {
+		if strings.Contains(html, banned) {
+			t.Fatalf("the report renders %q from a refused lane", banned)
+		}
+	}
+	if !strings.Contains(html, "secret gate") || !strings.Contains(html, "clean-lane-output") {
+		t.Fatal("the report does not say why the lane has no proof, or lost the clean lane")
+	}
+	// Rendering is itself defensive: a report built by hand with a refused
+	// lane's transcript still renders none of it.
+	l.Transcript = []Event{{Seq: 1, Event: "output", Step: "harness", Line: "canary-output"}}
+	l.Verdicts = []capsule.Verdict{{ID: "harness", Criterion: "canary-output", Evidence: "canary-output"}}
+	rep.Cells[0].Lanes[0] = l
+	page, _ = RenderPage(rep)
+	if strings.Contains(string(page), "canary-output") {
+		t.Fatal("RenderPage renders a transcript with no Capsule behind it")
+	}
+}

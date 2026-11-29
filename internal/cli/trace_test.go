@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -527,5 +528,39 @@ lanes:
 			t.Fatalf("%v: %+v", args, r)
 		}
 		leaks(r)
+	}
+}
+
+// End to end: 'bench --html' with a lane the secret gate refuses writes a
+// report that names the missing proof and its reason and holds nothing the
+// refused lane said; the clean lane's transcript is still there.
+func TestM3_2_BenchHTMLNeverRendersAGateRefusedTrace(t *testing.T) {
+	repo, cfg, _ := traceFixture(t)
+	token := "ghp_" + strings.Repeat("a", 35) + "7"
+	matrix := filepath.Join(t.TempDir(), "bench.yaml")
+	writeFiles(t, filepath.Dir(matrix), map[string]string{"bench.yaml": `id: leak
+k: 1
+fixtures:
+  - name: fix-greeting
+    repo: ` + repo + `
+    base_sha: HEAD
+    task_brief: greet.sh must print hello
+    verifier: default
+axes:
+  model: [example-model]
+  harness: [fast-agent, leaky-agent]
+`})
+	html := filepath.Join(t.TempDir(), "report")
+	r := run(t, repo, nil, "bench", "--matrix", matrix, "--html", html, "--config", cfg)
+	if r.code != ExitError || !strings.Contains(r.stderr, "1 lanes produced no capsule") || !strings.Contains(r.stderr, "secret gate") {
+		t.Fatalf("%+v", r)
+	}
+	assertNoTerm(t, r, token)
+	page, err := os.ReadFile(filepath.Join(html, "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := string(page); strings.Contains(s, "ghp_") || strings.Contains(s, "TOKEN=") || !strings.Contains(s, "secret gate") || !strings.Contains(s, "the greeting is misspelled") {
+		t.Fatal("the report renders the refused lane's trace, or lost the clean one")
 	}
 }

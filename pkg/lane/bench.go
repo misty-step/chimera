@@ -309,15 +309,20 @@ func Run(ctx context.Context, plan Plan, deps Deps) (*Report, error) {
 				cr.Lanes = append(cr.Lanes, lr)
 				continue
 			}
-			lr.Checkpoint, lr.Tree, lr.Verdicts, lr.Pass = res.Checkpoint, res.Tree, res.Verdicts, res.Passed()
-			lr.WallMS, lr.CostUSD, lr.Transcript, lr.Diff = res.Metrics.WallMS, res.Metrics.CostUSD, res.Transcript, res.Diff
+			lr.Checkpoint, lr.Tree, lr.Pass = res.Checkpoint, res.Tree, res.Passed()
+			lr.WallMS, lr.CostUSD = res.Metrics.WallMS, res.Metrics.CostUSD
 			lr.Timing, lr.Scope = res.Metrics.Timing, res.Metrics.Scope
 			lr.Warning = res.Warning
+			// The secret gate runs before anything the lane said is kept: a
+			// Capsule the gate refuses (or that never reached the store)
+			// leaves no transcript, diff, or verdict words in the report, so
+			// neither the HTML page nor --json can show what was not stored.
 			if err := deps.Push(ctx, res.Dir); err != nil {
 				lr.Error = err.Error()
 				lr.Pass = false
 			} else {
 				lr.Capsule = string(res.Address)
+				lr.Verdicts, lr.Transcript, lr.Diff = res.Verdicts, res.Transcript, res.Diff
 			}
 			os.RemoveAll(res.Dir)
 			cr.Lanes = append(cr.Lanes, lr)
