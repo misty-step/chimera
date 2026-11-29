@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"chimera/folio"
 	"chimera/pkg/capsule"
 	"chimera/pkg/objstore"
 	"chimera/pkg/secretscan"
@@ -525,7 +526,7 @@ func TestM1_4_ReportBundleFollowsDesignAndShipsLockedAssets(t *testing.T) {
 	if got := sha(read("media/capsule-write.svg")); got != "a778295fb943d0e0ca073862e67fad39b140a1c0ac84e49993316b85234ba289" {
 		t.Errorf("capsule-write.svg sha256 %s", got)
 	}
-	for _, name := range lockedAssets {
+	for _, name := range folio.LockedAssets() {
 		src, err := os.ReadFile(filepath.Join("..", "..", "folio", "assets", "trail-reference", filepath.FromSlash(name)))
 		if err != nil || !bytes.Equal(src, read(name)) {
 			t.Errorf("%s differs from the Folio asset (%v)", name, err)

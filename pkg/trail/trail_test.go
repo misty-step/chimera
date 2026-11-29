@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"chimera/folio"
 	"chimera/pkg/capsule"
 	"chimera/pkg/gitx"
 	"chimera/pkg/lane"
@@ -605,7 +606,7 @@ func TestM2_1_BundleShipsLockedAssetsAndCapsuleMediaByteExact(t *testing.T) {
 	if got := sha(read("favicon.svg")); got != "dc98e47e34fa87a7856088769013bd5a3ec2a631fbece9190cb8d6e7e165d7d5" {
 		t.Errorf("favicon.svg sha256 %s", got)
 	}
-	for _, name := range lane.LockedAssets() {
+	for _, name := range folio.LockedAssets() {
 		src, err := os.ReadFile(filepath.Join("..", "..", "folio", "assets", "trail-reference", filepath.FromSlash(name)))
 		if err != nil || !bytes.Equal(src, read(name)) {
 			t.Errorf("%s differs from the Folio asset (%v)", name, err)
@@ -666,7 +667,7 @@ func TestM2_1_BundleShipsLockedAssetsAndCapsuleMediaByteExact(t *testing.T) {
 		}
 		return nil
 	})
-	if len(names) != 2+len(lane.LockedAssets())+2 {
+	if len(names) != 2+len(folio.LockedAssets())+2 {
 		t.Errorf("bundle files: %v", names)
 	}
 	for _, n := range names {
