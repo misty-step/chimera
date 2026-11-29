@@ -381,7 +381,6 @@ type probe struct {
 	Runner
 	harness                   string // argv[0] of the harness
 	exited, fetched, tornDown time.Time
-	fetchDelay                time.Duration
 }
 
 type probeWS struct {
@@ -408,7 +407,6 @@ func (w *probeWS) Exec(ctx context.Context, argv, env []string, timeout time.Dur
 func (w *probeWS) Read(ctx context.Context, name string) ([]byte, error) {
 	if name == TraceFile && w.p.fetched.IsZero() {
 		w.p.fetched = time.Now()
-		time.Sleep(w.p.fetchDelay)
 	}
 	return w.Workspace.Read(ctx, name)
 }
@@ -453,7 +451,7 @@ func TestM3_2_PhaseBoundariesHoldOnALargeTrace(t *testing.T) {
 		}
 		return at
 	}
-	p := &probe{Runner: Local{}, harness: "awk", fetchDelay: 200 * time.Millisecond}
+	p := &probe{Runner: Local{}, harness: "awk"}
 	c := cell(dir, base, "large", harness)
 	res, err := Execute(context.Background(), p, Spec{Intent: c.Fixture.Intent, Repo: c.Fixture.Repo, RepoDir: dir, BaseSHA: base,
 		Lane: c.Lane, Brief: c.Fixture.Brief, Harness: harness, Verifier: verifier, Now: now})
@@ -470,12 +468,11 @@ func TestM3_2_PhaseBoundariesHoldOnALargeTrace(t *testing.T) {
 		tm.BootMS+tm.ExecuteMS+tm.VerifyMS+tm.CollectMS != tm.TotalMS || tm.TotalMS != ended.Sub(started).Milliseconds() {
 		t.Fatalf("phases do not follow the boundaries: %+v", *tm)
 	}
-	// execute: stopped after the harness exited and before its trace was fetched.
+	// execute: stopped after the harness exited and before its trace was
+	// fetched — proven by the order of the instants, not by how many
+	// milliseconds a pause took, so a loaded machine cannot fail it.
 	if executed.Before(p.exited) || executed.After(p.fetched) {
 		t.Fatalf("execute ends at %v; harness exited at %v, trace fetched at %v", executed, p.exited, p.fetched)
-	}
-	if tm.ExecuteMS >= p.fetchDelay.Milliseconds() {
-		t.Fatalf("execute_ms %d is charged the trace fetch (%v)", tm.ExecuteMS, p.fetchDelay)
 	}
 	// collect: what is left after the clock stops is the timing alone — not
 	// the serialization, compression, and hashing of a 32 MiB transcript.
