@@ -528,7 +528,7 @@ func (b *BranchPR) seal(ctx context.Context, intent string, base forge.SHA, tree
 		enc.Encode(e)
 		return seq
 	}
-	event(lane.Event{Event: "start", BaseSHA: string(base), Tree: tree})
+	event(lane.Event{Event: "start", Step: "inlet", BaseSHA: string(base), Tree: tree})
 	for _, p := range batch {
 		var paths []string
 		for _, f := range p.Files {
@@ -539,8 +539,8 @@ func (b *BranchPR) seal(ctx context.Context, intent string, base forge.SHA, tree
 	}
 	pass := true
 	const criterion = "only PRODUCT.md, DESIGN.md, folio/** changed"
-	at := event(lane.Event{Event: "verdict", ID: "fence", Criterion: criterion, Pass: &pass})
-	event(lane.Event{Event: "end"})
+	at := event(lane.Event{Event: "verdict", Step: "inlet", ID: "fence", Criterion: criterion, Pass: &pass})
+	event(lane.Event{Event: "end", Step: "inlet"})
 	verdicts, _ := json.MarshalIndent([]capsule.Verdict{{ID: "fence", Criterion: criterion, Pass: true,
 		Evidence: fmt.Sprintf("transcript:%d; %d paths changed against the target, all plain files inside the fence", at, changed)}}, "", "  ")
 

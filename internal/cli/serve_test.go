@@ -745,3 +745,49 @@ func TestM3_1_OnlyJSONPostsAreCommands(t *testing.T) {
 		}
 	}
 }
+
+// /healthz needs no token, but the Origin and Host rules are not the token's:
+// they hold for every request, the probe included (DESIGN.md §1.6).
+func TestM3_1_HealthzKeepsTheOriginAndHostRules(t *testing.T) {
+	repo, cfg, _ := traceFixture(t)
+	open := testServer(t, repo, cfg, nil, nil)
+	if r := call(t, "GET", open.URL+"/healthz", "", nil); r.status != 200 || schemaOf(t, r.body) != "chimera.health/v1" {
+		t.Fatalf("%+v", r)
+	}
+	for _, h := range []map[string]string{{"Host": "chimera.example.com"}, {"Origin": "https://evil.example.com"}} {
+		if r := call(t, "GET", open.URL+"/healthz", "", h); r.status != http.StatusForbidden || schemaOf(t, r.body) != "chimera.error/v1" || strings.Contains(r.body, `"release"`) {
+			t.Fatalf("%v: %+v", h, r)
+		}
+	}
+	// With a token, any host may probe; another origin still may not.
+	token := "serve-" + genTerm(t) + genTerm(t)
+	guarded := testServer(t, repo, cfg, map[string]string{"CHIMERA_SERVE_TOKEN": token}, nil)
+	if r := call(t, "GET", guarded.URL+"/healthz", "", map[string]string{"Host": "chimera.example.com"}); r.status != 200 {
+		t.Fatalf("%+v", r)
+	}
+	if r := call(t, "GET", guarded.URL+"/healthz", "", map[string]string{"Origin": "https://evil.example.com"}); r.status != http.StatusForbidden {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// An empty stream is an answer: over HTTP it is the same zero bytes the
+// command line prints, with the exit code as the status, not an error object.
+func TestM3_1_AnEmptyStreamAnswersNoBytesOverHTTP(t *testing.T) {
+	// An empty store and no work tree: a Ledger with nothing in it.
+	repo, state := t.TempDir(), t.TempDir()
+	cfg := writeConfig(t, "store:\n  endpoint: file://"+filepath.Join(state, "store")+"\nledger:\n  path: "+filepath.Join(state, "ledger.db")+"\n")
+	if r := run(t, repo, nil, "ledger", "rebuild", "--config", cfg); r.code != ExitOK {
+		t.Fatalf("%+v", r)
+	}
+	cli := run(t, repo, nil, "ledger", "dump", "--json", "--config", cfg)
+	if cli.code != ExitOK || cli.stdout != "" {
+		t.Fatalf("%+v", cli)
+	}
+	srv := testServer(t, repo, cfg, nil, nil)
+	for _, method := range []string{"GET", "POST"} {
+		r := call(t, method, srv.URL+"/v1/ledger/dump", "", nil)
+		if r.status != 200 || r.exit != "0" || r.body != cli.stdout {
+			t.Fatalf("%s: %+v", method, r)
+		}
+	}
+}

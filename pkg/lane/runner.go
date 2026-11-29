@@ -391,8 +391,12 @@ func (w *boatWS) Diff(ctx context.Context) ([]byte, error) {
 	return r.Stdout, nil
 }
 
+// TeardownTimeout bounds one sandbox teardown. Whoever waits for running
+// lanes to clean up (an interrupted 'chimera serve') waits at least this long.
+const TeardownTimeout = 5 * time.Minute
+
 func (w *boatWS) Teardown(ctx context.Context) error {
-	r := run(ctx, "", []string{w.bin, "delete", w.id, "--yes"}, boatEnv(), 5*time.Minute)
+	r := run(ctx, "", []string{w.bin, "delete", w.id, "--yes"}, boatEnv(), TeardownTimeout)
 	if r.ExitCode != 0 || r.Err != "" {
 		return fmt.Errorf("boat delete failed; sandbox %s may still exist", w.id)
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -29,10 +30,11 @@ var (
 	flagInbox     = flagSpec{Long: "limit", Arg: "n", Help: "most entries to print, newest first (default 20)"}
 )
 
-// inletConfigured reports whether chimera.yaml has an inlet block at all.
+// inletConfigured reports whether chimera.yaml has an inlet block at all:
+// any field of it set, so that half of one (a repo and its origins, say,
+// with no way to tell an owner) is refused by openInlet instead of ignored.
 func inletConfigured(cfg *config.Config) bool {
-	in := cfg.Inlet
-	return in.Issuer != "" || in.Audience != "" || in.JWKSURL != "" || in.JWKSFile != "" || len(in.Classifier.Command) > 0
+	return !reflect.ValueOf(cfg.Inlet).IsZero()
 }
 
 // openInlet builds the Inlet handler from the config: the same handler

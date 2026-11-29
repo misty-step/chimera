@@ -188,6 +188,18 @@ func TestM3_1_AnUnconfiguredInletRefusesToStart(t *testing.T) {
 	if s.code != ExitUsage || !strings.Contains(s.stderr, "serve: inlet: inlet.audience: not configured") {
 		t.Fatalf("%+v", s)
 	}
+	// Half of one with no verifier at all — the repo, its origins, its
+	// branch — is still half of one, not an absent block.
+	for _, body := range []string{
+		"inlet:\n  repo: acme/widget\n  allowed_origins: [\"https://app.example.com\"]\n  folio_branch: chimera/folio\n  token_cookie: edge\n",
+		"inlet:\n  repo: acme/widget\n",
+		"inlet:\n  daily_cap: 5\n",
+	} {
+		s := run(t, repo, nil, "serve", "--addr", "127.0.0.1:0", "--config", writeConfig(t, body))
+		if s.code != ExitUsage || !strings.Contains(s.stderr, "serve: inlet: inlet.") || !strings.Contains(s.stderr, ": not configured") || strings.Contains(s.stderr, "listening") {
+			t.Fatalf("%q: %+v", body, s)
+		}
+	}
 }
 
 // Parity for the Inlet: GET /v1 advertises POST /v1/inlet/nit, and the

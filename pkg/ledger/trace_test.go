@@ -187,7 +187,7 @@ func TestM3_3_TraceSearchFindsRunsByWhatTheirTracesSay(t *testing.T) {
 	}
 	// The run comes with its wall clock, so one query answers "what, and how long".
 	if !run.Timed || run.Timing.ExecuteMS != 900000 || run.Timing.TotalMS != 925000 || !run.Timing.Anomaly || run.Pass || run.Repo != "acme/widget" ||
-		run.Scope != (capsule.Scope{Files: 1, Lines: 2}) || run.Model != "example-model" || run.Records != 5 {
+		run.Scope != (capsule.Scope{Files: 1, Lines: 2}) || run.Model != "example-model" || run.Records != 7 {
 		t.Fatalf("%+v", run.Trace)
 	}
 	// Words in different records of one run do not make a match.
@@ -331,7 +331,7 @@ func TestM3_3_SecretsAreScreenedBeforeTraceStorage(t *testing.T) {
 		t.Fatalf("screening is not recorded:\n%s", dump.String())
 	}
 	traces, err := l.Traces(ctx)
-	if err != nil || len(traces) != 1 || traces[0].Records != 3 || traces[0].Screened != 2 {
+	if err != nil || len(traces) != 1 || traces[0].Records != 5 || traces[0].Screened != 2 {
 		t.Fatalf("%+v %v", traces, err)
 	}
 	// Neither the value nor words beside it find the record.
@@ -391,6 +391,29 @@ func TestM3_3_TracesAreDerivedAndRebuildEqualsIncrementalIndex(t *testing.T) {
 	}
 	if !strings.Contains(dump.String(), `"table":"trace_records"`) || !strings.Contains(dump.String(), "a late arrival") {
 		t.Fatal("trace records are not in the dump")
+	}
+	// The dump is a stream of objects, each with its schema (DESIGN.md §1.2),
+	// and every trace record is a row, bookkeeping included (PRODUCT.md §2.3).
+	records := 0
+	for _, line := range strings.Split(strings.TrimSpace(dump.String()), "\n") {
+		var row struct{ Schema, Table string }
+		if err := json.Unmarshal([]byte(line), &row); err != nil || row.Schema != DumpSchema || row.Table == "" {
+			t.Fatalf("dump line %q: %+v %v", line, row, err)
+		}
+		if row.Table == "trace_records" {
+			records++
+		}
+	}
+	traces, err := rebuilt.Traces(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 0
+	for _, tr := range traces {
+		want += tr.Records
+	}
+	if late := traces[len(traces)-1]; records != want || want == 0 {
+		t.Fatalf("%d trace_records rows, %d records (%+v)", records, want, late)
 	}
 	status, err := rebuilt.Status(ctx)
 	if err != nil || status.Traces != 5 {

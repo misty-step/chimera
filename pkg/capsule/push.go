@@ -297,13 +297,22 @@ func Gate(l *Local, scanner *secretscan.Scanner) []secretscan.Finding {
 		out = append(out, g.out...)
 	}
 	lo, hi := repoValueRange(l.Raw, l.Manifest.Repo)
+	tenantRule := func(rule string) bool {
+		return rule == secretscan.RuleTenantTerm || rule == secretscan.RuleDenylistTerm
+	}
+	var raw []secretscan.Finding
 	for _, f := range scanner.Scan(ManifestName, l.Raw) {
 		inRepo := f.Line == 1 && f.Col-1 >= lo && f.Col-1 < hi
-		if inRepo && (f.Rule == secretscan.RuleTenantTerm || f.Rule == secretscan.RuleDenylistTerm) {
+		if inRepo && tenantRule(f.Rule) {
 			continue
 		}
-		out = append(out, f)
+		raw = append(raw, f)
 	}
+	out = append(out, raw...)
+	// capsule.json is JSON like any other member, so it is read as decoded
+	// too: a tag or field whose escapes hide a value from the bytes is seen
+	// as the value. The repo field keeps its exemption, and only that field.
+	out = append(out, manifestDecoded(l.Raw, scanner, raw, tenantRule)...)
 	// A match visible in more than one layer at the same position is one finding.
 	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
 	dedup := out[:0]
@@ -314,6 +323,47 @@ func Gate(l *Local, scanner *secretscan.Scanner) []secretscan.Finding {
 	}
 	secretscan.Sort(dedup)
 	return dedup
+}
+
+// manifestDecoded scans every string capsule.json holds as decoded, wherever
+// an escape hides it from the bytes (PRODUCT.md §2.1: every JSON member).
+// seen are the findings the scan of the bytes made; a rule found there is not
+// reported twice. exempt rules do not apply to the repo field's own value,
+// exactly as for the bytes. Findings are capsule.json:1:1, the one line.
+func manifestDecoded(data []byte, scanner *secretscan.Scanner, seen []secretscan.Finding, exempt func(string) bool) []secretscan.Finding {
+	if !bytes.Contains(data, []byte(`\`)) {
+		return nil // no escapes: the bytes are the text
+	}
+	var doc map[string]any
+	if json.Unmarshal(data, &doc) != nil {
+		return nil // not a manifest Pack wrote; reading it fails before any request
+	}
+	var out []secretscan.Finding
+	reported := map[string]bool{}
+	for _, f := range seen {
+		reported[f.Rule] = true
+	}
+	visit := func(repo bool) func(string) {
+		return func(x string) {
+			if bytes.Contains(data, []byte(x)) {
+				return // verbatim in the bytes already scanned
+			}
+			for _, f := range scanner.Scan(ManifestName, []byte(x)) {
+				if reported[f.Rule] || (repo && exempt(f.Rule)) {
+					continue
+				}
+				reported[f.Rule] = true
+				out = append(out, secretscan.Finding{Path: ManifestName, Line: 1, Col: 1, Rule: f.Rule})
+			}
+		}
+	}
+	if repo, ok := doc["repo"]; ok {
+		delete(doc, "repo")
+		secretscan.WalkJSON("repo", visit(false))
+		secretscan.WalkJSON(repo, visit(true))
+	}
+	secretscan.WalkJSON(doc, visit(false))
+	return out
 }
 
 // repoValueRange returns the byte range of the repo value inside canonical

@@ -153,10 +153,19 @@ func TestM3_2_LaneRecordsPromptToolCallsDecisionsArtifactsAndPhases(t *testing.T
 	if events[0].Event != "start" || events[len(events)-1].Event != "end" {
 		t.Fatalf("transcript is not bracketed: %s … %s", events[0].Event, events[len(events)-1].Event)
 	}
+	// Every record carries seq, checkpoint, event, and the step that
+	// produced it (PRODUCT.md §2.7): start and end are the lane's, and a
+	// verdict is the step whose word it is.
 	for i, e := range events {
-		if e.Seq != i+1 || e.Checkpoint != res.Checkpoint {
-			t.Fatalf("event %d: seq %d checkpoint %q", i, e.Seq, e.Checkpoint)
+		if e.Seq != i+1 || e.Checkpoint != res.Checkpoint || e.Event == "" || e.Step == "" {
+			t.Fatalf("event %d: seq %d checkpoint %q event %q step %q", i, e.Seq, e.Checkpoint, e.Event, e.Step)
 		}
+	}
+	if events[0].Step != "lane" || events[len(events)-1].Step != "lane" {
+		t.Fatalf("start %q end %q", events[0].Step, events[len(events)-1].Step)
+	}
+	if v := find("verdict", "verifier"); len(v) != len(res.Verdicts) || len(v) == 0 {
+		t.Fatalf("verdicts from verdicts.json: %+v", v)
 	}
 	// Every record kind renders as one transcript line.
 	for _, e := range events {
@@ -536,4 +545,39 @@ func TestM3_2_PhaseBoundariesHoldOnALargeTrace(t *testing.T) {
 	if notes != 2000 || phases != len(capsule.Phases) || !strings.Contains(lines[len(lines)-1], `"event":"end"`) {
 		t.Fatalf("%d harness records, %d phase records, last %s", notes, phases, lines[len(lines)-1][:40])
 	}
+}
+
+// The prompt Chimera hands the harness is recorded word for word: the 16 KiB
+// field bound is for what a harness reports, not for Chimera's own record.
+func TestM3_2_ThePromptIsRecordedWordForWordWhateverItsLength(t *testing.T) {
+	dir, base := fixture(t)
+	c := cell(dir, base, "good-agent", goodHarness)
+	brief := strings.Repeat("make greet.sh print hello; ", 1500) + "the end"
+	if len(brief) <= maxTraceField {
+		t.Fatal("the brief is within the field bound; the case proves nothing")
+	}
+	spec := Spec{Intent: c.Fixture.Intent, Repo: c.Fixture.Repo, RepoDir: dir, BaseSHA: base, Lane: c.Lane, Brief: brief,
+		Harness: c.Harness, Verifier: c.Fixture.Verifier}
+	res, err := Execute(context.Background(), Local{}, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := capsule.Load(res.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := capsule.Unzstd(l.Members[capsule.MemberTranscript])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var e Event
+		if json.Unmarshal([]byte(line), &e) == nil && e.Event == "prompt" && e.Step == "lane" {
+			if e.Body != strings.TrimSpace(c.Lane.Prompt+"\n\n"+brief) {
+				t.Fatalf("prompt is %d bytes, want %d", len(e.Body), len(strings.TrimSpace(c.Lane.Prompt+"\n\n"+brief)))
+			}
+			return
+		}
+	}
+	t.Fatal("no prompt record")
 }

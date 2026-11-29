@@ -139,3 +139,48 @@ func TestM3_2_SealerEqualsPack(t *testing.T) {
 		t.Fatal("a member path outside the capsule was accepted")
 	}
 }
+
+// capsule.json is JSON too: a tag (or any field) whose escapes hide a value
+// from the bytes is read as decoded, so the manifest cannot carry what a
+// member could not. The repo field keeps its tenant exemption, decoded or not.
+func TestM3_2_GateReadsTheManifestAsDecoded(t *testing.T) {
+	secret := `zq9\Hidden7tok-4471`
+	gate := secretscan.New([]secretscan.Term{
+		{Value: secret, Rule: secretscan.RuleConfiguredSecret},
+		{Value: `acme\widget`, Rule: secretscan.RuleTenantTerm},
+	})
+	pack := func(meta Meta) *Local {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, MemberDiff), []byte("diff\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		meta.Intent, meta.Checkpoint = "folio:"+strings.Repeat("9", 64), "ckpt_01HF7YAT02R6VD6GGABK0CNJ1E"
+		if _, err := Pack(dir, meta); err != nil {
+			t.Fatal(err)
+		}
+		l, err := Load(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	l := pack(Meta{Tags: []string{"note:" + secret}})
+	if strings.Contains(string(l.Raw), secret) {
+		t.Fatal("the secret survives encoding; the case proves nothing")
+	}
+	if f := Gate(l, gate); len(f) != 1 || f[0].Path != ManifestName || f[0].Line != 1 || f[0].Rule != secretscan.RuleConfiguredSecret {
+		t.Fatalf("tag: %+v", f)
+	}
+	// The repo field names a tenant repository by definition: exempt from
+	// tenant terms as decoded as it is as bytes, and from nothing else.
+	if f := Gate(pack(Meta{Repo: `acme\widget`}), gate); len(f) != 0 {
+		t.Fatalf("repo: %+v", f)
+	}
+	if f := Gate(pack(Meta{Repo: `acme\widget`, Tags: []string{`acme\widget`}}), gate); len(f) != 1 || f[0].Rule != secretscan.RuleTenantTerm {
+		t.Fatalf("tenant term outside the repo field: %+v", f)
+	}
+	if f := Gate(pack(Meta{Repo: secret}), gate); len(f) != 1 || f[0].Rule != secretscan.RuleConfiguredSecret {
+		t.Fatalf("secret in the repo field: %+v", f)
+	}
+}
