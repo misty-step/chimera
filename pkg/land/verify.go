@@ -33,8 +33,9 @@ type LaneVerifier struct {
 	Target   string       // for the land:<target> tag
 	Verifier lane.Command // run on every rebased tree
 	Runner   string       // "" means local
-	Deps     lane.Deps    // runner lookup, capsule push, indexing
-	Epoch    func() int   // for the epoch:<n> tag; nil omits it
+	Sandbox  *capsule.Sandbox
+	Deps     lane.Deps  // runner lookup, capsule push, indexing
+	Epoch    func() int // for the epoch:<n> tag; nil omits it
 }
 
 // Verify has the signature Train.Verify wants.
@@ -52,7 +53,11 @@ func (v LaneVerifier) Verify(ctx context.Context, c forge.Change, rb Rebased) (V
 	}
 	// A runner that cannot be had is the lander's configuration, not the
 	// change: stop before anything is judged.
-	if _, err := v.Deps.Runner(runner); err != nil {
+	r, err := v.Deps.Runner(runner)
+	if err != nil {
+		return Verification{}, err
+	}
+	if r, err = lane.ConfigureRunner(r, v.Sandbox); err != nil {
 		return Verification{}, err
 	}
 	// Keep the typed error of the Capsule push: the lane reports only text.
@@ -65,7 +70,7 @@ func (v LaneVerifier) Verify(ctx context.Context, c forge.Change, rb Rebased) (V
 		}
 	}
 	plan := lane.Plan{K: 1, Tags: tags, Cells: []lane.Cell{{
-		Fixture: f, VerifyOnly: true, Lane: capsule.LaneConfig{ContextPolicy: "none", Runner: runner},
+		Fixture: f, Runner: r, VerifyOnly: true, Lane: capsule.LaneConfig{ContextPolicy: "none", Runner: runner, Sandbox: v.Sandbox},
 	}}}
 	rep, err := lane.Run(ctx, plan, deps)
 	if ctx.Err() != nil {

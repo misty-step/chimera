@@ -6,12 +6,14 @@ package lane
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -145,10 +147,11 @@ func run(ctx context.Context, dir string, argv, env []string, timeout time.Durat
 // baseEnv is the process environment minus Chimera's own secrets, which no
 // harness or verifier needs and no transcript should be able to echo.
 func baseEnv() []string {
-	var env []string
+	env := []string{}
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "CHIMERA_S3_") || strings.HasPrefix(kv, "CHIMERA_FORGE_") || strings.HasPrefix(kv, "CHIMERA_SERVE_") ||
-			strings.HasPrefix(kv, "CHIMERA_INLET_TOKEN") || strings.HasPrefix(kv, "CHIMERA_SENTRY_") {
+			strings.HasPrefix(kv, "CHIMERA_INLET_TOKEN") || strings.HasPrefix(kv, "CHIMERA_SENTRY_") ||
+			strings.HasPrefix(kv, "CHIMERA_PROFILE_") || strings.HasPrefix(kv, "BOAT_API_KEY=") {
 			continue
 		}
 		env = append(env, kv)
@@ -188,7 +191,14 @@ func (w *localWS) Dir() string    { return w.tree }
 func (w *localWS) OutDir() string { return w.out }
 
 func (w *localWS) Put(_ context.Context, name string, data []byte) error {
-	if err := os.WriteFile(filepath.Join(w.out, filepath.Base(name)), data, 0o644); err != nil {
+	if !fs.ValidPath(name) {
+		return fmt.Errorf("invalid output path")
+	}
+	dst := filepath.Join(w.out, name)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return fmt.Errorf("cannot create output directory")
+	}
+	if err := os.WriteFile(dst, data, 0o600); err != nil {
 		return fmt.Errorf("cannot write %s", name)
 	}
 	return nil
@@ -248,7 +258,8 @@ func (w *localWS) Teardown(ctx context.Context) error {
 // Boat runs lanes in a remote ephemeral sandbox through its CLI. Every
 // interaction is one invocation of Command: new, ssh, scp, delete.
 type Boat struct {
-	Command string // executable name; "boat" when empty
+	Command string   // executable name; "boat" when empty
+	Env     []string // isolated CLI environment when non-nil (except HOME, allocated per sandbox)
 	sandbox *capsule.Sandbox
 }
 
@@ -261,50 +272,76 @@ func (b Boat) bin() string {
 	return b.Command
 }
 
-var boatIDRE = regexp.MustCompile(`\bbx_[A-Za-z0-9]+\b`)
+var boatIDRE = regexp.MustCompile(`^bx_[A-Za-z0-9]+$`)
 
 const boatRoot = "chimera-lane"
 
 type boatWS struct {
-	bin, id, home, base string
+	bin, id, home, cliHome string
+	env                    []string
 }
 
-// boatEnv keeps the CLI from updating itself in the middle of a lane.
-func boatEnv() []string { return append(baseEnv(), "BOAT_NO_UPDATE=1") }
-
-func (b Boat) cli(ctx context.Context, timeout time.Duration, args ...string) ExecResult {
-	return run(ctx, "", append([]string{b.bin()}, args...), boatEnv(), timeout)
-}
-
-// Provision creates a sandbox and seeds it with the tree at baseSHA: a tar
-// archive is copied over and committed, so the remote tree hash equals the
-// local one and diffs carry the same blob IDs.
-func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (Workspace, error) {
-	args := []string{"new", "--json"}
-	if s := b.sandbox; s != nil {
-		if s.Environment != "" {
-			args = append(args, "--environment", s.Environment)
-		} else {
-			args = append(args, "--no-env")
+// Provision creates a sandbox and seeds it with the tree at baseSHA.
+func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (_ Workspace, err error) {
+	s := capsule.Sandbox{}
+	if b.sandbox != nil {
+		s = *b.sandbox
+	}
+	if s.TTLSec == 0 {
+		s.TTLSec = 3600
+	}
+	if s.NetworkPolicy == "" {
+		s.NetworkPolicy = "environment"
+	}
+	args := []string{"new", "--json", "--no-snapshots", "--ttl", strconv.Itoa(s.TTLSec), "--network", s.NetworkPolicy}
+	if s.Environment == "" {
+		args = append(args, "--no-env")
+	} else {
+		args = append(args, "--environment", s.Environment)
+	}
+	ws := &boatWS{bin: b.bin(), env: b.Env}
+	if b.Env == nil {
+		ws.env = baseEnv()
+		// Unprofiled Boat still needs its control-plane credential, not the lane.
+		if key, ok := os.LookupEnv("BOAT_API_KEY"); ok {
+			ws.env = append(ws.env, "BOAT_API_KEY="+key)
 		}
-		if s.NetworkPolicy != "" {
-			args = append(args, "--network", s.NetworkPolicy)
+	} else {
+		ws.cliHome, err = os.MkdirTemp("", "chimera-boat-")
+		if err != nil {
+			return nil, fmt.Errorf("cannot isolate boat CLI home")
 		}
-		if s.TTLSec > 0 {
-			args = append(args, "--ttl", strconv.Itoa(s.TTLSec))
+		ws.env = append(append([]string{}, b.Env...), "HOME="+ws.cliHome, "XDG_CONFIG_HOME="+ws.cliHome)
+	}
+	ws.env = append(ws.env, "BOAT_NO_UPDATE=1")
+	if err := ctx.Err(); err != nil {
+		os.RemoveAll(ws.cliHome)
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, ws.Teardown(context.WithoutCancel(ctx)))
+		}
+	}()
+	// Once submitted, wait for the ID even if the caller cancels.
+	created := ws.cli(context.WithoutCancel(ctx), 10*time.Minute, args...)
+	for _, line := range bytes.Split(created.Stdout, []byte{'\n'}) {
+		var reply struct{ ID string }
+		if json.Unmarshal(line, &reply) == nil && boatIDRE.MatchString(reply.ID) {
+			ws.id = reply.ID
+			break
 		}
 	}
-	created := b.cli(ctx, 10*time.Minute, args...)
-	id := boatIDRE.FindString(string(created.Stdout))
-	if created.ExitCode != 0 || created.Err != "" || id == "" {
+	if created.ExitCode != 0 || created.Err != "" || ws.id == "" {
 		return nil, fmt.Errorf("boat new failed")
 	}
-	ws := &boatWS{bin: b.bin(), id: id, base: baseSHA}
 	fail := func(what string) (Workspace, error) {
-		ws.Teardown(context.WithoutCancel(ctx))
 		return nil, fmt.Errorf("boat %s failed", what)
 	}
-	home := ws.sh(ctx, time.Minute, "mkdir -p "+boatRoot+"/tree "+boatRoot+"/out && pwd")
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	home := ws.sh(ctx, time.Minute, "umask 077 && mkdir -p "+boatRoot+"/tree "+boatRoot+"/out && pwd")
 	if home.ExitCode != 0 || home.Err != "" {
 		return fail("ssh")
 	}
@@ -319,7 +356,7 @@ func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (Workspace
 	if _, err := gitx.Run(ctx, repoDir, "archive", "--format=tar", "-o", tmp.Name(), baseSHA); err != nil {
 		return fail("archive")
 	}
-	if r := b.cli(ctx, 10*time.Minute, "scp", tmp.Name(), id+":"+boatRoot+"/base.tar"); r.ExitCode != 0 || r.Err != "" {
+	if r := ws.cli(ctx, 10*time.Minute, "scp", tmp.Name(), ws.id+":"+boatRoot+"/base.tar"); r.ExitCode != 0 || r.Err != "" {
 		return fail("scp")
 	}
 	seed := "cd " + boatRoot + "/tree && tar -xf ../base.tar && rm ../base.tar && git init -q && git add -A && " +
@@ -333,7 +370,11 @@ func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (Workspace
 // sh runs one shell command line in the sandbox. It is passed as a single
 // argument so that the remote shell, not the local one, interprets it.
 func (w *boatWS) sh(ctx context.Context, timeout time.Duration, script string) ExecResult {
-	return run(ctx, "", []string{w.bin, "ssh", w.id, script}, boatEnv(), timeout)
+	return w.cli(ctx, timeout, "ssh", w.id, script)
+}
+
+func (w *boatWS) cli(ctx context.Context, timeout time.Duration, args ...string) ExecResult {
+	return run(ctx, "", append([]string{w.bin}, args...), w.env, timeout)
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
@@ -342,14 +383,25 @@ func (w *boatWS) Dir() string    { return w.home + "/" + boatRoot + "/tree" }
 func (w *boatWS) OutDir() string { return w.home + "/" + boatRoot + "/out" }
 
 func (w *boatWS) Put(ctx context.Context, name string, data []byte) error {
+	if !fs.ValidPath(name) {
+		return fmt.Errorf("invalid output path")
+	}
+	dst := w.OutDir() + "/" + name
+	if strings.Contains(name, "/") {
+		if r := w.sh(ctx, time.Minute, "mkdir -p -- "+shellQuote(path.Dir(dst))); r.ExitCode != 0 {
+			return fmt.Errorf("boat mkdir failed")
+		}
+	}
 	tmp, err := os.CreateTemp("", "chimera-put-*")
 	if err != nil {
 		return fmt.Errorf("cannot write %s", name)
 	}
 	defer os.Remove(tmp.Name())
-	tmp.Write(data)
-	tmp.Close()
-	r := run(ctx, "", []string{w.bin, "scp", tmp.Name(), w.id + ":" + boatRoot + "/out/" + filepath.Base(name)}, boatEnv(), 5*time.Minute)
+	_, err = tmp.Write(data)
+	if cerr := tmp.Close(); err != nil || cerr != nil {
+		return fmt.Errorf("cannot stage %s", name)
+	}
+	r := w.cli(ctx, 5*time.Minute, "scp", tmp.Name(), w.id+":"+boatRoot+"/out/"+name)
 	if r.ExitCode != 0 || r.Err != "" {
 		return fmt.Errorf("boat scp failed")
 	}
@@ -409,7 +461,13 @@ func (w *boatWS) Diff(ctx context.Context) ([]byte, error) {
 }
 
 func (w *boatWS) Teardown(ctx context.Context) error {
-	r := run(ctx, "", []string{w.bin, "delete", w.id, "--yes"}, boatEnv(), 5*time.Minute)
+	if w.cliHome != "" {
+		defer os.RemoveAll(w.cliHome)
+	}
+	if w.id == "" {
+		return nil
+	}
+	r := w.cli(ctx, 5*time.Minute, "delete", w.id, "--yes")
 	if r.ExitCode != 0 || r.Err != "" {
 		return fmt.Errorf("boat delete failed; sandbox %s may still exist", w.id)
 	}

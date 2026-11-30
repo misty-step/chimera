@@ -395,6 +395,8 @@ func (r *recorder) ingest(step string, data, seen []byte) {
 type vars struct {
 	PromptFile, ScentFile, OutDir, Workspace       string
 	LaneFile, Reasoning, SystemPrompt              string
+	SystemPromptFile, MCPConfigFile, SkillsDir     string
+	Tools                                          []string
 	Model, Effort, Skill, Prompt, ContextPolicy    string
 	Intent, Checkpoint, Brief, Harness, RunnerName string
 }
@@ -450,8 +452,8 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		if terr := ws.Teardown(context.WithoutCancel(ctx)); terr != nil {
 			if res != nil {
 				res.Warning = fmt.Sprintf("runner %s: %s", runner.Name(), terr)
-			} else if err == nil {
-				err = fmt.Errorf("runner %s: %w", runner.Name(), terr)
+			} else {
+				err = fmt.Errorf("runner %s: %w (cleanup: %w)", runner.Name(), err, terr)
 			}
 		}
 	}()

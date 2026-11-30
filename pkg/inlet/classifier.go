@@ -211,10 +211,13 @@ func (c CommandClassifier) Classify(ctx context.Context, nit Nit, folio FolioSna
 	cmd.Stdin = bytes.NewReader(stdin)
 	var out capBuffer
 	cmd.Stdout, cmd.Stderr = &out, io.Discard
-	// The classifier needs none of Chimera's own secrets.
+	// The classifier needs none of Chimera's own secrets. Keep Env non-nil
+	// even when everything is filtered, so exec does not inherit the parent.
+	cmd.Env = []string{}
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "CHIMERA_S3_") && !strings.HasPrefix(kv, "CHIMERA_FORGE_") && !strings.HasPrefix(kv, "CHIMERA_SERVE_") &&
-			!strings.HasPrefix(kv, "CHIMERA_INLET_TOKEN") && !strings.HasPrefix(kv, "CHIMERA_SENTRY_") {
+			!strings.HasPrefix(kv, "CHIMERA_INLET_TOKEN") && !strings.HasPrefix(kv, "CHIMERA_SENTRY_") &&
+			!strings.HasPrefix(kv, "CHIMERA_PROFILE_") && !strings.HasPrefix(kv, "BOAT_API_KEY=") {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}

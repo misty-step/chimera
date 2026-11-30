@@ -89,8 +89,8 @@ func helpTop() string {
 		}
 	}
 	var b strings.Builder
-	b.WriteString("usage: chimera <noun> <verb> [args] [--flags]\n")
-	b.WriteString("       chimera <verb> [args] [--flags]\n\n")
+	b.WriteString("usage: chimera <noun> <verb> | <verb> [args] [--flags]\n")
+	b.WriteString("\n")
 	b.WriteString("commands:\n")
 	b.WriteString(table("  ", rows))
 	b.WriteString("\nglobal flags:\n")
@@ -134,7 +134,7 @@ func helpCommand(c *command) string {
 	}
 	b.WriteString("\nflags:\n")
 	b.WriteString(table("  ", flagRows(append(append([]flagSpec{}, c.Flags...), globals...))))
-	b.WriteString("\n" + exitLine)
+	b.WriteString(exitLine)
 	return b.String()
 }
 

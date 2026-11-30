@@ -375,13 +375,18 @@ func TestM2_3_CommandClassifierRunsTheConfiguredCommand(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "classify.sh")
 	// Echoes what it was asked, so the test can see the request, then decides.
-	body := "#!/bin/sh\ncat > \"" + filepath.Join(dir, "request.json") + "\"\n" +
+	body := `#!/bin/sh
+test -z "${CHIMERA_PROFILE_ACME_A_FORGE_TOKEN+x}${CHIMERA_PROFILE_ACME_A_BOAT_API_KEY+x}${BOAT_API_KEY+x}" || exit 3
+` + "cat > \"" + filepath.Join(dir, "request.json") + "\"\n" +
 		`printf '{"kind":"violation","clause":"DESIGN.md §2.2","brief":"Use the accent.","acceptance":["[UI-1]"],"summary":"accent"}'` + "\n"
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("CHIMERA_S3_SECRET_ACCESS_KEY", "do-not-pass-on")
 	t.Setenv("CHIMERA_FORGE_TOKEN", "do-not-pass-on")
+	t.Setenv("CHIMERA_PROFILE_ACME_A_FORGE_TOKEN", "do-not-pass-on")
+	t.Setenv("CHIMERA_PROFILE_ACME_A_BOAT_API_KEY", "do-not-pass-on")
+	t.Setenv("BOAT_API_KEY", "do-not-pass-on")
 	c := CommandClassifier{Argv: []string{"sh", script}, Timeout: 20 * time.Second}
 	d, err := c.Classify(ctx, Nit{URL: "https://app.example.com/", Text: "wrong blue"}, FolioSnapshot{Product: "P", Design: "D"})
 	if err != nil || d.Kind != KindViolation || d.Clause != "DESIGN.md §2.2" || d.Brief != "Use the accent." || d.Validate() != nil {

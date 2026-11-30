@@ -29,6 +29,11 @@ const FileName = "chimera.yaml"
 
 // Config mirrors chimera.example.yaml. Unknown keys are a load error.
 type Config struct {
+	Profiles       map[string]Profile `yaml:"profiles"`
+	Active         *Profile           `yaml:"-"`
+	BoatEnv        []string           `yaml:"-"`
+	profileSecrets []string           // screening only: profile credentials and superseded ambient values
+
 	Tenant    Tenant                    `yaml:"tenant"`
 	Store     Store                     `yaml:"store"`
 	Ledger    Ledger                    `yaml:"ledger"`
@@ -169,8 +174,9 @@ type Env func(key string) string
 // Options are flag-level overrides; they win over env and file.
 type Options struct {
 	// File is an explicit config path (--config). If set it must exist.
-	File string
-	Dir  string // directory used to discover ./chimera.yaml; defaults to "."
+	File    string
+	Profile string
+	Dir     string // directory used to discover ./chimera.yaml; defaults to "."
 }
 
 // LoadError is an invalid-config error (exit code 2 at the CLI).
@@ -213,6 +219,9 @@ func Load(opts Options, env Env) (*Config, error) {
 		cfg.Path = path
 	}
 	applyEnv(cfg, env)
+	if err := cfg.selectProfile(opts.Profile, env); err != nil {
+		return nil, err
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
@@ -490,7 +499,11 @@ func (c *Config) derivedTerms() []string {
 // repoValues lists every repository named anywhere in the config.
 func (c *Config) repoValues() []string {
 	out := append([]string{}, c.Tenant.Repos...)
-	for _, r := range []string{c.Forge.Repo, c.Inlet.Repo} {
+	repos := []string{c.Forge.Repo, c.Inlet.Repo}
+	for _, p := range c.Profiles {
+		repos = append(repos, p.Forge.Repo)
+	}
+	for _, r := range repos {
 		if r != "" {
 			out = append(out, r)
 		}
@@ -511,19 +524,24 @@ func (c *Config) TenantTerms() []secretscan.Term {
 	add(secretscan.RuleTenantTerm, c.Tenant.OwnerEmails...)
 	add(secretscan.RuleTenantTerm, c.repoValues()...)
 	add(secretscan.RuleTenantTerm, c.derivedTerms()...)
-	add(secretscan.RuleTenantTerm, c.Store.Bucket)
 	// The identity provider's host names the operator as surely as a bucket does.
 	if u, err := url.Parse(c.Inlet.Issuer); err == nil && c.Inlet.Issuer != "" && u.Hostname() != "" && !placeholderDomain(u.Hostname()) {
 		add(secretscan.RuleTenantTerm, u.Hostname())
 	}
-	if c.Store.Endpoint != "" {
-		if u, err := url.Parse(c.Store.Endpoint); err == nil && u.Hostname() != "" {
+	addStore := func(s Store) {
+		add(secretscan.RuleTenantTerm, s.Bucket)
+		if u, err := url.Parse(s.Endpoint); err == nil && u.Hostname() != "" {
 			add(secretscan.RuleTenantTerm, u.Hostname())
 		}
+	}
+	addStore(c.Store)
+	for _, p := range c.Profiles {
+		addStore(p.Store)
 	}
 	for _, k := range SecretEnv {
 		add(secretscan.RuleConfiguredSecret, c.Secrets[k])
 	}
+	add(secretscan.RuleConfiguredSecret, c.profileSecrets...)
 	return out
 }
 
