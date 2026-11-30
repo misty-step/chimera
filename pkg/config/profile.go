@@ -46,7 +46,12 @@ func (c *Config) selectProfile(name string, env Env) error {
 		return fail("profile requires a configured lane, explicit sandbox and object_store")
 	}
 	for _, k := range keys[:4] {
-		c.Secrets["CHIMERA_"+k] = secret(name, k)
+		key := "CHIMERA_" + k
+		// Replace the adapter binding without forgetting what the gate must screen.
+		if ambient := c.Secrets[key]; ambient != "" {
+			c.profileSecrets = append(c.profileSecrets, ambient)
+		}
+		c.Secrets[key] = secret(name, k)
 	}
 	if (u.Scheme != "file" && (p.Store.Bucket == "" || c.Secrets["CHIMERA_S3_ACCESS_KEY_ID"] == "" || c.Secrets["CHIMERA_S3_SECRET_ACCESS_KEY"] == "")) ||
 		(p.Forge.Kind == "git" && p.Forge.Dir == "") ||
