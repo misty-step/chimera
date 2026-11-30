@@ -29,6 +29,13 @@ chimera <verb> [args]                       # top-level verbs only: run, lane, b
 - `chimera run` and `chimera lane` accept one of `--lane <name>`, `--lane-file <path>` (JSON/YAML),
   or `--lane-json <json>`. HTTP `POST /v1/run` accepts the same names in `flags`; `lane-file` is
   relative to the server's working directory, not the caller's. Only trusted operators should have run access.
+- External verifier runs always print one `chimera.lane.handoff/v1` JSON object on stdout, even without
+  `--json`. Its status is `pending_external_verifier` (exit 3 / HTTP 202). Write the bound report
+  to `verdicts.json` and run the supplied `settle_command` in the same runtime (config, profile and
+  working directory). `lane settle --json` and `POST /v1/lane/settle` return `chimera.lane.settle/v1`
+  with the new `capsule`, `parent`, `base_sha`, `head_tree`, `pass` and `verdicts`, even when a
+  criterion fails (exit 1 / HTTP 422). Other failures use `chimera.error/v1`. Without `--json`, a
+  recorded settlement prints the new address. The HTTP `flags.verdicts` value is a server-side path.
 - `chimera bench --matrix <file>` uses `axes` mapping LaneConfig field names or dotted paths
   (such as `sandbox.environment`) to lists of alternatives. A list-valued field takes one list
   per alternative, for example `skills: [[review], [review, test]]`. `system_prompt`, `reasoning`,

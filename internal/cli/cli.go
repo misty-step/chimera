@@ -280,6 +280,12 @@ var commands = []*command{
 		Run:   runRun,
 	},
 	{
+		Path: []string{"lane", "settle"}, Summary: "record external verdicts for a pending builder capsule",
+		Detail: []string{"Settles a lane handoff (exit 3). Exits 1 if any external criterion fails."},
+		Flags:  settleFlags,
+		Run:    runLaneSettle,
+	},
+	{
 		Path: []string{"bench"}, Summary: "fan out K lanes per cell over frozen fixtures",
 		Detail: []string{
 			"Cells are the cross product of the matrix's LaneConfig axes per fixture.",

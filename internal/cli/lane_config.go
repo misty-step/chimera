@@ -96,6 +96,8 @@ func (c *ctx) resolveCell(cfg *config.Config, f lane.Fixture, lc capsule.LaneCon
 	}
 	if v := lc.Verifier; v != nil {
 		switch {
+		case lane.ExternalVerifier(lc):
+			// The external verifier runs on the coordinator, not in this workspace.
 		case v.Command != "":
 			cell.Fixture.Verifier = lane.Command{Argv: []string{"sh", "-c", v.Command}}
 		default:

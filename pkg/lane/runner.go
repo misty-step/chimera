@@ -49,6 +49,8 @@ type Workspace interface {
 	Tree(ctx context.Context) (string, error)
 	// Diff returns base_sha..result in git format with full blob IDs.
 	Diff(ctx context.Context) ([]byte, error)
+	// HeadTree returns the post-image tree ID from the private index built by Diff.
+	HeadTree(ctx context.Context) (string, error)
 	Teardown(ctx context.Context) error
 }
 
@@ -247,6 +249,11 @@ func (w *localWS) Diff(ctx context.Context) ([]byte, error) {
 	return gitx.RunInput(ctx, w.tree, nil, env, diffArgs(w.base)...)
 }
 
+func (w *localWS) HeadTree(ctx context.Context) (string, error) {
+	out, err := gitx.RunInput(ctx, w.tree, nil, []string{"GIT_INDEX_FILE=" + filepath.Join(w.root, "diff.index")}, "write-tree")
+	return strings.TrimSpace(string(out)), err
+}
+
 func (w *localWS) Teardown(ctx context.Context) error {
 	_, err := gitx.Run(ctx, w.repoDir, "worktree", "remove", "--force", w.tree)
 	// Ring-0 files were made read-only; make the scratch tree removable.
@@ -285,8 +292,8 @@ var boatIDRE = regexp.MustCompile(`^bx_[A-Za-z0-9]+$`)
 const boatRoot = "chimera-lane"
 
 type boatWS struct {
-	bin, id, home, cliHome string
-	env                    []string
+	bin, id, home, cliHome, base string
+	env                          []string
 }
 
 // Provision creates a sandbox and seeds it with the tree at baseSHA.
@@ -359,8 +366,10 @@ func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (_ Workspa
 		return nil, err
 	}
 	seed := "cd " + boatRoot + "/tree && git init -q && git add -A && " +
-		"git -c user.name=chimera -c user.email=chimera@example.com commit -q --allow-empty -m base"
-	if r := ws.sh(ctx, 5*time.Minute, seed); r.ExitCode != 0 || r.Err != "" {
+		"git -c user.name=chimera -c user.email=chimera@example.com commit -q --allow-empty -m base && git rev-parse HEAD"
+	r := ws.sh(ctx, 5*time.Minute, seed)
+	ws.base = lastLine(r.Stdout)
+	if r.ExitCode != 0 || r.Err != "" || !gitObjectID.MatchString(ws.base) {
 		return fail("seed")
 	}
 	return ws, nil
@@ -485,10 +494,10 @@ func (w *boatWS) Tree(ctx context.Context) (string, error) {
 
 func (w *boatWS) Diff(ctx context.Context) ([]byte, error) {
 	var quoted []string
-	for _, a := range diffArgs("HEAD") {
+	for _, a := range diffArgs(w.base) {
 		quoted = append(quoted, shellQuote(a))
 	}
-	script := "cd " + boatRoot + "/tree && export GIT_INDEX_FILE=\"$PWD/../diff.index\" && git read-tree HEAD && git add -A && git " + strings.Join(quoted, " ")
+	script := "cd " + boatRoot + "/tree && export GIT_INDEX_FILE=\"$PWD/../diff.index\" && git read-tree " + w.base + " && git add -A && git " + strings.Join(quoted, " ")
 	r := w.sh(ctx, 5*time.Minute, script)
 	if r.ExitCode != 0 || r.Err != "" {
 		return nil, fmt.Errorf("boat ssh failed")
@@ -497,6 +506,14 @@ func (w *boatWS) Diff(ctx context.Context) ([]byte, error) {
 		return nil, fmt.Errorf("diff exceeds the %d MiB transfer cap", maxOutput>>20)
 	}
 	return r.Stdout, nil
+}
+
+func (w *boatWS) HeadTree(ctx context.Context) (string, error) {
+	r := w.sh(ctx, time.Minute, "cd "+boatRoot+"/tree && GIT_INDEX_FILE=\"$PWD/../diff.index\" git write-tree")
+	if r.ExitCode != 0 || r.Err != "" || r.StdoutTruncated {
+		return "", fmt.Errorf("boat write-tree failed")
+	}
+	return lastLine(r.Stdout), nil
 }
 
 func (w *boatWS) Teardown(ctx context.Context) error {

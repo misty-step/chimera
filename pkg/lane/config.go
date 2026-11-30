@@ -45,6 +45,13 @@ func family(lc capsule.LaneConfig) string {
 	return strings.TrimSpace(f[0])
 }
 
+// ExternalVerifier reports whether the verifier is handed off instead of run.
+func ExternalVerifier(lc capsule.LaneConfig) bool {
+	v := lc.Verifier
+	return v != nil && (v.Runner == "external" || v.Harness == "external" ||
+		(v.Sandbox != nil && v.Sandbox.Runner == "external"))
+}
+
 func Validate(lc capsule.LaneConfig) error {
 	if lc.Harness == "" || !validPolicy(lc.ContextPolicy) {
 		return fmt.Errorf("lane requires a harness and a valid context_policy")
@@ -70,6 +77,17 @@ func Validate(lc capsule.LaneConfig) error {
 				return fmt.Errorf("sandbox creds must be named references")
 			}
 		}
+	}
+	if ExternalVerifier(lc) {
+		v := lc.Verifier
+		if !v.CrossFamily || strings.TrimSpace(lc.ModelFamily) == "" || strings.TrimSpace(v.ModelFamily) == "" || family(lc) == family(v.LaneConfig) {
+			return fmt.Errorf("external verifier requires cross_family: true and explicit, different model families")
+		}
+		if v.Command != "" || v.Verifier != nil || len(v.Fallbacks) != 0 || v.Sandbox != nil ||
+			(v.Runner != "" && v.Runner != "external") || !validPolicy(v.ContextPolicy) {
+			return fmt.Errorf("external verifier must be terminal and cannot provision a sandbox or run a command")
+		}
+		return nil
 	}
 	if v := lc.Verifier; v != nil && v.Command == "" {
 		if v.CrossFamily && (family(lc) == "" || family(v.LaneConfig) == "" || family(lc) == family(v.LaneConfig)) {

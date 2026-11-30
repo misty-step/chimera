@@ -46,8 +46,9 @@ type Spec struct {
 	Harness  Command
 	Verifier Command
 
-	AgentVerifier *capsule.LaneConfig
-	Retry         bool
+	AgentVerifier  *capsule.LaneConfig
+	Retry          bool
+	requireCleanup bool // an external handoff requires clean teardown of every attempt
 	// VerifyOnly skips the harness: the lane judges the tree at BaseSHA as it
 	// is. Land uses it to verify the tree that will land (PRODUCT.md §2.5).
 	VerifyOnly bool
@@ -228,7 +229,8 @@ type Result struct {
 	Tags       []string
 	// Warning is a problem that did not invalidate the evidence, such as a
 	// sandbox that could not be torn down.
-	Warning string
+	Warning  string
+	HeadTree string // set only when external verification is pending
 }
 
 // Passed reports whether every criterion passed (and there is at least one).
@@ -422,6 +424,15 @@ func render(argv []string, v vars) ([]string, error) {
 // a harness that fails or times out still yields a Capsule, with a failing
 // verdict rather than a missing one.
 func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err error) {
+	external := ExternalVerifier(spec.Lane)
+	if external {
+		if err := Validate(spec.Lane); err != nil {
+			return nil, err
+		}
+		if spec.VerifyOnly {
+			return nil, fmt.Errorf("external verification requires a builder")
+		}
+	}
 	if s := spec.Lane.Sandbox; s != nil && s.TTLSec > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(s.TTLSec)*time.Second)
@@ -450,7 +461,12 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		// Tear down even when interrupted. A sandbox that will not go away does
 		// not undo a finished lane: the Capsule stands and the failure is reported.
 		if terr := ws.Teardown(context.WithoutCancel(ctx)); terr != nil {
-			if res != nil {
+			if (external || spec.requireCleanup) && res != nil {
+				os.RemoveAll(res.Dir)
+				res, err = nil, fmt.Errorf("runner %s: cleanup: %w", runner.Name(), terr)
+			} else if (external || spec.requireCleanup) && errors.Is(err, errRetryHarness) {
+				err = fmt.Errorf("runner %s: cleanup: %w", runner.Name(), terr)
+			} else if res != nil {
 				res.Warning = fmt.Sprintf("runner %s: %s", runner.Name(), terr)
 			} else {
 				err = fmt.Errorf("runner %s: %w (cleanup: %w)", runner.Name(), err, terr)
@@ -548,68 +564,72 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		addVerdict(capsule.Verdict{ID: "harness", Criterion: "harness starts", Pass: false, Evidence: hres.Err})
 	}
 
-	// Verifier: run after the harness, whatever the harness did.
-	_ = ws.Exec(ctx, []string{"rm", "-f", ws.OutDir() + "/" + capsule.MemberVerdicts}, nil, time.Minute)
 	var vres ExecResult
-	if lc := spec.AgentVerifier; lc != nil {
-		spec.Brief = ""
-		v, env, prompt, err = prepareAgent(ctx, ws, spec, *lc, checkpoint, "verifier-", runner.Name())
-		if err != nil {
-			return nil, err
+	if !external {
+		// Verifier: run after the harness, whatever the harness did.
+		_ = ws.Exec(ctx, []string{"rm", "-f", ws.OutDir() + "/" + capsule.MemberVerdicts}, nil, time.Minute)
+		if lc := spec.AgentVerifier; lc != nil {
+			spec.Brief = ""
+			v, env, prompt, err = prepareAgent(ctx, ws, spec, *lc, checkpoint, "verifier-", runner.Name())
+			if err != nil {
+				return nil, err
+			}
+			if prompt != "" {
+				rec.add(Event{Event: "prompt", Step: "verifier", Body: bound(prompt)})
+			}
 		}
-		if prompt != "" {
-			rec.add(Event{Event: "prompt", Step: "verifier", Body: bound(prompt)})
+		vargv, verr := render(spec.Verifier.Argv, v)
+		if verr != nil || len(vargv) == 0 {
+			vres = ExecResult{ExitCode: -1, Err: "verifier command is not runnable"}
+			if verr != nil {
+				vres.Err = verr.Error()
+			}
+			rec.add(Event{Event: "output", Step: "verifier", Line: vres.Err})
+		} else {
+			vres = ws.Exec(ctx, vargv, env, spec.Verifier.Timeout)
+			rec.exec("verifier", spec.Verifier.Argv, vres)
 		}
-	}
-	vargv, verr := render(spec.Verifier.Argv, v)
-	if verr != nil || len(vargv) == 0 {
-		vres = ExecResult{ExitCode: -1, Err: "verifier command is not runnable"}
-		if verr != nil {
-			vres.Err = verr.Error()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		rec.add(Event{Event: "output", Step: "verifier", Line: vres.Err})
-	} else {
-		vres = ws.Exec(ctx, vargv, env, spec.Verifier.Timeout)
-		rec.exec("verifier", spec.Verifier.Argv, vres)
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	written, rerr := ws.Read(ctx, capsule.MemberVerdicts)
-	switch {
-	case vres.TimedOut:
-		// A verifier that exceeds its timeout fails, whatever it wrote.
-		addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier completes within its timeout", Pass: false,
-			Evidence: fmt.Sprintf("timed out after %s", spec.Verifier.Timeout)})
-	case vres.Err != "":
-		addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier starts", Pass: false, Evidence: vres.Err})
-	case spec.AgentVerifier != nil && vres.ExitCode != 0:
-		addVerdict(capsule.Verdict{ID: "verifier", Criterion: "agent verifier exits 0", Pass: false})
-	case rerr == nil:
-		var vs []capsule.Verdict
-		if json.Unmarshal(written, &vs) != nil || len(vs) == 0 {
-			addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier writes a valid verdicts.json", Pass: false, Evidence: "verdicts.json is malformed or empty"})
-			break
-		}
-		for _, vd := range vs {
-			if strings.TrimSpace(vd.ID) == "" || strings.TrimSpace(vd.Criterion) == "" {
-				addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier writes a valid verdicts.json", Pass: false, Evidence: "a verdict lacks id or criterion"})
-				continue
+		written, rerr := ws.Read(ctx, capsule.MemberVerdicts)
+		switch {
+		case vres.TimedOut:
+			// A verifier that exceeds its timeout fails, whatever it wrote.
+			addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier completes within its timeout", Pass: false,
+				Evidence: fmt.Sprintf("timed out after %s", spec.Verifier.Timeout)})
+		case vres.Err != "":
+			addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier starts", Pass: false, Evidence: vres.Err})
+		case spec.AgentVerifier != nil && vres.ExitCode != 0:
+			addVerdict(capsule.Verdict{ID: "verifier", Criterion: "agent verifier exits 0", Pass: false})
+		case rerr == nil:
+			var vs []capsule.Verdict
+			if json.Unmarshal(written, &vs) != nil || len(vs) == 0 {
+				addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier writes a valid verdicts.json", Pass: false, Evidence: "verdicts.json is malformed or empty"})
+				break
+			}
+			for _, vd := range vs {
+				if strings.TrimSpace(vd.ID) == "" || strings.TrimSpace(vd.Criterion) == "" {
+					addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier writes a valid verdicts.json", Pass: false, Evidence: "a verdict lacks id or criterion"})
+					continue
+				}
+				addVerdict(vd)
+			}
+		case errors.Is(rerr, fs.ErrNotExist):
+			// No verdicts.json: the exit code becomes a single criterion.
+			vd := capsule.Verdict{ID: "verifier", Criterion: "verifier exits 0", Pass: vres.ExitCode == 0}
+			if !vd.Pass {
+				vd.Evidence = fmt.Sprintf("exit %d: %s", vres.ExitCode, lastLine(vres.Output))
 			}
 			addVerdict(vd)
+		default:
+			addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verdicts.json is readable", Pass: false, Evidence: "cannot read verdicts.json"})
 		}
-	case errors.Is(rerr, fs.ErrNotExist):
-		// No verdicts.json: the exit code becomes a single criterion.
-		vd := capsule.Verdict{ID: "verifier", Criterion: "verifier exits 0", Pass: vres.ExitCode == 0}
-		if !vd.Pass {
-			vd.Evidence = fmt.Sprintf("exit %d: %s", vres.ExitCode, lastLine(vres.Output))
+		if raw, err := ws.Read(ctx, TraceFile); err == nil {
+			rec.ingest("verifier", raw, traced)
 		}
-		addVerdict(vd)
-	default:
-		addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verdicts.json is readable", Pass: false, Evidence: "cannot read verdicts.json"})
-	}
-	if raw, err := ws.Read(ctx, TraceFile); err == nil {
-		rec.ingest("verifier", raw, traced)
+	} else if hres.ExitCode != 0 && len(verdicts) == 0 {
+		addVerdict(capsule.Verdict{ID: "harness", Criterion: "builder exits 0", Pass: false})
 	}
 	verified := now()
 
@@ -646,6 +666,18 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		}
 	}
 
+	var headTree string
+	var handoff []byte
+	if external && len(verdicts) == 0 {
+		headTree, err = ws.HeadTree(ctx)
+		if err != nil || !gitObjectID.MatchString(headTree) {
+			return nil, fmt.Errorf("runner %s: cannot record builder head tree", runner.Name())
+		}
+		verdicts = []capsule.Verdict{}
+		handoff, _ = json.Marshal(externalWork{HeadTree: headTree, Brief: spec.Brief})
+		spec.Tags = append(append([]string{}, spec.Tags...), pendingExternal)
+	}
+
 	metrics := capsule.Metrics{}
 	if raw, err := ws.Read(ctx, "usage.json"); err == nil {
 		var u capsule.Usage
@@ -666,7 +698,9 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	}
 	artifact(capsule.MemberDiff, diff)
 	artifact("proof/harness.log", hres.Output)
-	artifact("proof/verifier.log", vres.Output)
+	if !external {
+		artifact("proof/verifier.log", vres.Output)
+	}
 
 	// Seal everything the timing does not depend on before the clock stops:
 	// the transcript is serialized and compressed, every member written and
@@ -702,9 +736,19 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		{capsule.MemberDiff, diff},
 		{capsule.MemberVerdicts, append(vjson, '\n')},
 		{"proof/harness.log", hres.Output},
-		{"proof/verifier.log", vres.Output},
 	} {
 		if err = sealer.Write(m.name, m.data); err != nil {
+			return nil, err
+		}
+	}
+
+	if !external {
+		if err = sealer.Write("proof/verifier.log", vres.Output); err != nil {
+			return nil, err
+		}
+	}
+	if handoff != nil {
+		if err = sealer.Write(externalHandoffMember, handoff); err != nil {
 			return nil, err
 		}
 	}
@@ -745,7 +789,7 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		return nil, err
 	}
 	return &Result{Dir: dir, Address: addr, Checkpoint: checkpoint, BaseSHA: spec.BaseSHA, Tree: tree, Verdicts: verdicts,
-		Metrics: metrics, Diff: diff, Transcript: rec.events, Tags: spec.Tags}, nil
+		Metrics: metrics, Diff: diff, Transcript: rec.events, Tags: spec.Tags, HeadTree: headTree}, nil
 }
 
 func lastLine(out []byte) string {

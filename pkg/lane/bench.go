@@ -243,6 +243,8 @@ type LaneReport struct {
 	Transcript []Event           `json:"-"`
 	Diff       []byte            `json:"-"`
 
+	HeadTree string `json:"head_tree,omitempty"`
+
 	EffectiveLane capsule.LaneConfig `json:"-"`
 }
 
@@ -281,6 +283,19 @@ func (r *Report) Failed() int {
 		}
 	}
 	return n
+}
+
+// UsesExternalVerifier checks the primary attempt and its fallback waterfall.
+func (cell Cell) UsesExternalVerifier() bool {
+	if ExternalVerifier(cell.Lane) {
+		return true
+	}
+	for _, alt := range cell.Alternates {
+		if ExternalVerifier(alt.Lane) {
+			return true
+		}
+	}
+	return false
 }
 
 // Run executes every cell K times, sequentially and in plan order, so the
@@ -332,7 +347,7 @@ func Run(ctx context.Context, plan Plan, deps Deps) (*Report, error) {
 				Intent: cell.Fixture.Intent, Repo: cell.Fixture.Repo, RepoDir: cell.Fixture.RepoDir, BaseSHA: cell.Fixture.BaseSHA,
 				Lane: cell.Lane, Brief: cell.Fixture.Brief, Harness: cell.Harness, Verifier: cell.Fixture.Verifier,
 				Tags: tags, Env: deps.Env, Ring0: deps.Ring0, Price: cell.Price, Now: deps.Now, VerifyOnly: cell.VerifyOnly,
-				QueuedAt: queued, Budget: deps.Budget, AgentVerifier: cell.AgentVerifier, Retry: len(cell.Alternates) > 0,
+				QueuedAt: queued, Budget: deps.Budget, AgentVerifier: cell.AgentVerifier, Retry: len(cell.Alternates) > 0, requireCleanup: cell.UsesExternalVerifier(),
 			}
 			if deps.Scent != nil && cell.wantsScent() {
 				spec.Scent = deps.Scent(ctx, cell)
@@ -373,6 +388,7 @@ func Run(ctx context.Context, plan Plan, deps Deps) (*Report, error) {
 				lr.Pass = false
 			} else {
 				lr.Capsule = string(res.Address)
+				lr.HeadTree = res.HeadTree
 				lr.Verdicts, lr.Transcript, lr.Diff = res.Verdicts, res.Transcript, res.Diff
 			}
 			os.RemoveAll(res.Dir)
