@@ -363,10 +363,20 @@ case "$cmd" in
     echo "{\"id\":\"$id\",\"status\":\"ready\"}" ;;
   ssh)
     id=$1; shift
+    test "$#" = 1 || exit 64
+    case "$1" in
+      'umask 077 && mkdir -p chimera-lane/tree'*) stage=ssh ;;
+      'tar -xzf - -C '*) stage=archive ;;
+      *'git init -q'*) stage=seed ;;
+      'umask 077 && '*'cat > '*) stage=put ;;
+      *) stage=exec ;;
+    esac
+    echo "$stage" >> "$FAKE_BOAT_ROOT/stages.log"
+    if test "${FAKE_BOAT_FAIL:-}" = "$stage"; then
+      echo 'fixture diagnostic: do not surface' >&2
+      exit 42
+    fi
     cd "$FAKE_BOAT_ROOT/$id" && HOME="$FAKE_BOAT_ROOT/$id" GIT_CONFIG_GLOBAL=/dev/null sh -c "$*" ;;
-  scp)
-    dst=$2; id=${dst%%:*}; path=${dst#*:}
-    mkdir -p "$(dirname "$FAKE_BOAT_ROOT/$id/$path")" && cp "$1" "$FAKE_BOAT_ROOT/$id/$path" ;;
   delete)
     test "$2" = "--yes" || exit 64
     rm -rf "$FAKE_BOAT_ROOT/$1"; echo "deleted $1" >> "$FAKE_BOAT_ROOT/calls.log" ;;
@@ -413,7 +423,7 @@ func TestM1_4_BoatRunnerWithFakeExecutable(t *testing.T) {
 	// Every sandbox that was created was deleted, even after a timeout.
 	log, _ := os.ReadFile(filepath.Join(root, "calls.log"))
 	calls := string(log)
-	if strings.Count(calls, "new\n") != 2 || strings.Count(calls, "deleted bx_fake") != 2 || !strings.Contains(calls, "scp\n") || !strings.Contains(calls, "ssh\n") {
+	if strings.Count(calls, "new\n") != 2 || strings.Count(calls, "deleted bx_fake") != 2 || strings.Contains(calls, "scp\n") || !strings.Contains(calls, "ssh\n") {
 		t.Fatalf("calls:\n%s", calls)
 	}
 	left, _ := filepath.Glob(filepath.Join(root, "bx_*"))

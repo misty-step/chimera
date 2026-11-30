@@ -110,8 +110,11 @@ context_policy ∈ { none, push, push+pull }
 - Every production run is a Bench of `K=1`. `chimera run` and `chimera bench` share one code path.
 - `Runner` is the only sandbox abstraction. It provisions a workspace at `(repo, base_sha)`, executes the
   harness command, executes the verifier, collects artifacts, and tears down. Adapters: `local` (temporary git
-  worktree, for development and tests) and `boat` (remote ephemeral sandbox via its CLI). Harness and verifier
-  are command templates from config; Chimera does not embed any agent.
+  worktree, for development and tests) and `boat` (remote ephemeral sandbox via its CLI). The Boat runner
+  streams a compressed Git archive and scratch-file contents over non-interactive SSH stdin, without SFTP.
+  The checkout is seeded only after the archive upload succeeds. Scratch files can be read back using their
+  relative paths, including nested paths. Harness and verifier are command templates from config;
+  Chimera does not embed any agent.
 - `effort`, `skill`, and top-level `runner` remain compatible aliases. The expanded spec is screened as
   decoded data before provisioning, including nested verifiers and fallback overrides. Credential and MCP
   environment references are names only, never embedded values.
@@ -386,7 +389,7 @@ timing:
   `github.com/klauspost/compress/zstd`, `gopkg.in/yaml.v3`. No cloud SDKs; SigV4 is implemented and tested
   against the published AWS signing test vectors. Adding a dependency is a Folio change.
 - Git is invoked as the `git` binary; no Git libraries.
-- Tests never touch the network. Object store tests use the in-process fake; Runner tests use `local`.
+- Tests never touch the network. Object store tests use the in-process fake; Runner tests use `local` or a fake Boat CLI.
 - Each test that proves an acceptance criterion names it: `TestM1_2_PutIsWriteOnce`.
 
 ---
