@@ -147,10 +147,11 @@ func run(ctx context.Context, dir string, argv, env []string, timeout time.Durat
 // baseEnv is the process environment minus Chimera's own secrets, which no
 // harness or verifier needs and no transcript should be able to echo.
 func baseEnv() []string {
-	var env []string
+	env := []string{}
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "CHIMERA_S3_") || strings.HasPrefix(kv, "CHIMERA_FORGE_") || strings.HasPrefix(kv, "CHIMERA_SERVE_") ||
-			strings.HasPrefix(kv, "CHIMERA_INLET_TOKEN") || strings.HasPrefix(kv, "CHIMERA_SENTRY_") {
+			strings.HasPrefix(kv, "CHIMERA_INLET_TOKEN") || strings.HasPrefix(kv, "CHIMERA_SENTRY_") ||
+			strings.HasPrefix(kv, "CHIMERA_PROFILE_") || strings.HasPrefix(kv, "BOAT_API_KEY=") {
 			continue
 		}
 		env = append(env, kv)
@@ -301,6 +302,10 @@ func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (_ Workspa
 	ws := &boatWS{bin: b.bin(), env: b.Env}
 	if b.Env == nil {
 		ws.env = baseEnv()
+		// Unprofiled Boat still needs its control-plane credential, not the lane.
+		if key, ok := os.LookupEnv("BOAT_API_KEY"); ok {
+			ws.env = append(ws.env, "BOAT_API_KEY="+key)
+		}
 	} else {
 		ws.cliHome, err = os.MkdirTemp("", "chimera-boat-")
 		if err != nil {
