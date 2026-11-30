@@ -99,6 +99,10 @@ func (w *capWriter) bytes() []byte {
 // run executes one process with a timeout, killing its whole process group
 // when the timeout or the parent context fires.
 func run(ctx context.Context, dir string, argv, env []string, timeout time.Duration) ExecResult {
+	return runWithStdin(ctx, dir, argv, env, timeout, nil)
+}
+
+func runWithStdin(ctx context.Context, dir string, argv, env []string, timeout time.Duration, stdin io.Reader) ExecResult {
 	if len(argv) == 0 {
 		return ExecResult{ExitCode: -1, Err: "empty command"}
 	}
@@ -111,6 +115,7 @@ func run(ctx context.Context, dir string, argv, env []string, timeout time.Durat
 	cmd := exec.CommandContext(tctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = env
+	cmd.Stdin = stdin
 	var out, stdout capWriter
 	cmd.Stdout, cmd.Stderr = io.MultiWriter(&out, &stdout), &out
 	setProcessGroup(cmd)
@@ -256,7 +261,7 @@ func (w *localWS) Teardown(ctx context.Context) error {
 }
 
 // Boat runs lanes in a remote ephemeral sandbox through its CLI. Every
-// interaction is one invocation of Command: new, ssh, scp, delete.
+// interaction is one invocation of Command: new, ssh, delete.
 type Boat struct {
 	Command string   // executable name; "boat" when empty
 	Env     []string // isolated CLI environment when non-nil (except HOME, allocated per sandbox)
@@ -347,19 +352,10 @@ func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (_ Workspa
 	}
 	lines := strings.Split(strings.TrimSpace(string(home.Stdout)), "\n")
 	ws.home = strings.TrimSpace(lines[len(lines)-1])
-	tmp, err := os.CreateTemp("", "chimera-base-*.tar")
-	if err != nil {
-		return fail("archive")
+	if err := ws.uploadTree(ctx, repoDir, baseSHA); err != nil {
+		return nil, err
 	}
-	tmp.Close()
-	defer os.Remove(tmp.Name())
-	if _, err := gitx.Run(ctx, repoDir, "archive", "--format=tar", "-o", tmp.Name(), baseSHA); err != nil {
-		return fail("archive")
-	}
-	if r := ws.cli(ctx, 10*time.Minute, "scp", tmp.Name(), ws.id+":"+boatRoot+"/base.tar"); r.ExitCode != 0 || r.Err != "" {
-		return fail("scp")
-	}
-	seed := "cd " + boatRoot + "/tree && tar -xf ../base.tar && rm ../base.tar && git init -q && git add -A && " +
+	seed := "cd " + boatRoot + "/tree && git init -q && git add -A && " +
 		"git -c user.name=chimera -c user.email=chimera@example.com commit -q --allow-empty -m base"
 	if r := ws.sh(ctx, 5*time.Minute, seed); r.ExitCode != 0 || r.Err != "" {
 		return fail("seed")
@@ -367,10 +363,52 @@ func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (_ Workspa
 	return ws, nil
 }
 
+// uploadTree pipes the compressed archive straight to SSH without buffering
+// it. Both commands must succeed before Provision can seed the checkout.
+func (w *boatWS) uploadTree(ctx context.Context, repoDir, baseSHA string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("boat archive failed")
+	}
+	defer reader.Close()
+	defer writer.Close()
+
+	archive := exec.CommandContext(ctx, "git", "archive", "--format=tar.gz", baseSHA)
+	archive.Dir = repoDir
+	archive.Stdout = writer
+	setProcessGroup(archive)
+	if err := archive.Start(); err != nil {
+		return fmt.Errorf("boat archive failed")
+	}
+	writer.Close() // Only Git keeps the write end open; SSH receives EOF when Git exits.
+
+	result := w.shWithStdin(ctx, 0, "tar -xzf - -C "+boatRoot+"/tree", reader)
+	reader.Close()
+	uploadFailed := result.ExitCode != 0 || result.Err != ""
+	if uploadFailed {
+		cancel() // Don't leave the archive producer running if SSH stops reading.
+	}
+	archiveErr := archive.Wait()
+	killProcessGroup(archive)
+	if uploadFailed {
+		return fmt.Errorf("boat upload failed")
+	}
+	if archiveErr != nil {
+		return fmt.Errorf("boat archive failed")
+	}
+	return nil
+}
+
 // sh runs one shell command line in the sandbox. It is passed as a single
 // argument so that the remote shell, not the local one, interprets it.
 func (w *boatWS) sh(ctx context.Context, timeout time.Duration, script string) ExecResult {
-	return w.cli(ctx, timeout, "ssh", w.id, script)
+	return w.shWithStdin(ctx, timeout, script, nil)
+}
+
+func (w *boatWS) shWithStdin(ctx context.Context, timeout time.Duration, script string, stdin io.Reader) ExecResult {
+	return runWithStdin(ctx, "", []string{w.bin, "ssh", w.id, script}, w.env, timeout, stdin)
 }
 
 func (w *boatWS) cli(ctx context.Context, timeout time.Duration, args ...string) ExecResult {
@@ -386,31 +424,30 @@ func (w *boatWS) Put(ctx context.Context, name string, data []byte) error {
 	if !fs.ValidPath(name) {
 		return fmt.Errorf("invalid output path")
 	}
-	dst := w.OutDir() + "/" + name
-	if strings.Contains(name, "/") {
-		if r := w.sh(ctx, time.Minute, "mkdir -p -- "+shellQuote(path.Dir(dst))); r.ExitCode != 0 {
-			return fmt.Errorf("boat mkdir failed")
-		}
+	dst := boatRoot + "/out/" + filepath.ToSlash(name)
+	script := "umask 077 && "
+	if path.Dir(dst) != boatRoot+"/out" {
+		script += "mkdir -p -- " + shellQuote(path.Dir(dst)) + " && "
 	}
-	tmp, err := os.CreateTemp("", "chimera-put-*")
-	if err != nil {
-		return fmt.Errorf("cannot write %s", name)
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(data)
-	if cerr := tmp.Close(); err != nil || cerr != nil {
-		return fmt.Errorf("cannot stage %s", name)
-	}
-	r := w.cli(ctx, 5*time.Minute, "scp", tmp.Name(), w.id+":"+boatRoot+"/out/"+name)
+	r := w.shWithStdin(ctx, 5*time.Minute, script+"cat > "+shellQuote(dst), bytes.NewReader(data))
 	if r.ExitCode != 0 || r.Err != "" {
-		return fmt.Errorf("boat scp failed")
+		return fmt.Errorf("boat upload failed")
 	}
 	return nil
 }
 
 func (w *boatWS) Read(ctx context.Context, name string) ([]byte, error) {
-	p := shellQuote(boatRoot + "/out/" + filepath.Base(name))
-	if r := w.sh(ctx, time.Minute, "test -f "+p); r.ExitCode != 0 {
+	if !fs.ValidPath(name) {
+		return nil, fmt.Errorf("invalid output path")
+	}
+	p := shellQuote(boatRoot + "/out/" + filepath.ToSlash(name))
+	// Boat may report both SSH failures and nonzero remote exit codes as
+	// exit 1. Report absence explicitly on a successful SSH call instead.
+	probe := w.sh(ctx, time.Minute, "test -f "+p+" || printf missing")
+	if probe.ExitCode != 0 || probe.Err != "" {
+		return nil, fmt.Errorf("boat ssh failed")
+	}
+	if string(probe.Stdout) == "missing" {
 		return nil, fs.ErrNotExist
 	}
 	r := w.sh(ctx, 5*time.Minute, "cat "+p)
@@ -418,7 +455,7 @@ func (w *boatWS) Read(ctx context.Context, name string) ([]byte, error) {
 		return nil, fmt.Errorf("boat ssh failed")
 	}
 	if r.StdoutTruncated {
-		return nil, fmt.Errorf("%s exceeds the %d MiB transfer cap", name, maxOutput>>20)
+		return nil, fmt.Errorf("output file exceeds the %d MiB transfer cap", maxOutput>>20)
 	}
 	return r.Stdout, nil
 }

@@ -18,8 +18,6 @@ func TestM4_2_BoatMaterialization(t *testing.T) {
 	script := strings.Replace(fakeBoat, "  new)", `  new)
     printf '%s\n' "$*" >> "$FAKE_BOAT_ROOT/flags"
     echo '{"event":"starting"}'`, 1)
-	script = strings.Replace(script, "  scp)", `  scp)
-    test "${FAIL_SCP:-}" != 1 || exit 1`, 1)
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -46,9 +44,9 @@ test "$5" = read
 	if !res.Passed() {
 		t.Fatalf("materialization checks failed: %+v", res.Verdicts)
 	}
-	t.Setenv("FAIL_SCP", "1")
-	if _, err := (Boat{Command: bin}).Provision(context.Background(), dir, base); err == nil {
-		t.Fatal("expected provisioning failure")
+	t.Setenv("FAKE_BOAT_FAIL", "archive")
+	if _, err := (Boat{Command: bin}).Provision(context.Background(), dir, base); err == nil || err.Error() != "boat upload failed" {
+		t.Fatalf("expected upload failure, got %v", err)
 	}
 	flags, _ := os.ReadFile(filepath.Join(root, "flags"))
 	want := "--json --no-snapshots --ttl 90 --network deny --environment acme-a\n--json --no-snapshots --ttl 3600 --network environment --no-env\n"
