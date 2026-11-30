@@ -196,10 +196,10 @@ func (w *localWS) Dir() string    { return w.tree }
 func (w *localWS) OutDir() string { return w.out }
 
 func (w *localWS) Put(_ context.Context, name string, data []byte) error {
-	if !fs.ValidPath(name) {
+	if !fs.ValidPath(name) || name == "." {
 		return fmt.Errorf("invalid output path")
 	}
-	dst := filepath.Join(w.out, name)
+	dst := filepath.Join(w.out, filepath.FromSlash(name))
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return fmt.Errorf("cannot create output directory")
 	}
@@ -210,7 +210,10 @@ func (w *localWS) Put(_ context.Context, name string, data []byte) error {
 }
 
 func (w *localWS) Read(_ context.Context, name string) ([]byte, error) {
-	return os.ReadFile(filepath.Join(w.out, filepath.Base(name)))
+	if !fs.ValidPath(name) || name == "." {
+		return nil, fmt.Errorf("invalid output path")
+	}
+	return os.ReadFile(filepath.Join(w.out, filepath.FromSlash(name)))
 }
 
 func (w *localWS) Exec(ctx context.Context, argv, env []string, timeout time.Duration) ExecResult {
@@ -387,16 +390,15 @@ func (w *boatWS) uploadTree(ctx context.Context, repoDir, baseSHA string) error 
 	result := w.shWithStdin(ctx, 0, "tar -xzf - -C "+boatRoot+"/tree", reader)
 	reader.Close()
 	uploadFailed := result.ExitCode != 0 || result.Err != ""
-	if uploadFailed {
-		cancel() // Don't leave the archive producer running if SSH stops reading.
-	}
 	archiveErr := archive.Wait()
 	killProcessGroup(archive)
+	// Closing the reader unblocks Git on a failed upload. A broken pipe
+	// caused by SSH exiting is an upload failure, not a bad archive.
+	if archiveErr != nil && !(uploadFailed && archiveBrokenPipe(archiveErr)) {
+		return fmt.Errorf("boat archive failed")
+	}
 	if uploadFailed {
 		return fmt.Errorf("boat upload failed")
-	}
-	if archiveErr != nil {
-		return fmt.Errorf("boat archive failed")
 	}
 	return nil
 }
@@ -421,7 +423,7 @@ func (w *boatWS) Dir() string    { return w.home + "/" + boatRoot + "/tree" }
 func (w *boatWS) OutDir() string { return w.home + "/" + boatRoot + "/out" }
 
 func (w *boatWS) Put(ctx context.Context, name string, data []byte) error {
-	if !fs.ValidPath(name) {
+	if !fs.ValidPath(name) || name == "." {
 		return fmt.Errorf("invalid output path")
 	}
 	dst := boatRoot + "/out/" + filepath.ToSlash(name)
@@ -437,7 +439,7 @@ func (w *boatWS) Put(ctx context.Context, name string, data []byte) error {
 }
 
 func (w *boatWS) Read(ctx context.Context, name string) ([]byte, error) {
-	if !fs.ValidPath(name) {
+	if !fs.ValidPath(name) || name == "." {
 		return nil, fmt.Errorf("invalid output path")
 	}
 	p := shellQuote(boatRoot + "/out/" + filepath.ToSlash(name))
