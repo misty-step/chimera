@@ -497,8 +497,9 @@ func derivedTerms(emails, repos []string) []string {
 	return out
 }
 
-// TenantTerms returns the runtime gate's terms. The active profile's name
-// and forge repo are not sources of forbidden terms for its own runtime.
+// TenantTerms returns the runtime gate's terms. The active profile's name,
+// forge repo, and store bucket are not sources of forbidden terms for its own
+// runtime.
 func (c *Config) TenantTerms() []secretscan.Term {
 	return c.tenantTerms(false)
 }
@@ -523,13 +524,14 @@ func (c *Config) tenantTerms(audit bool) []secretscan.Term {
 	}
 	add(secretscan.RuleConfiguredSecret, c.profileSecrets...)
 
+	screenAllProfiles := audit || c.activeProfileName == ""
 	repos := append([]string{}, c.Tenant.Repos...)
 	repos = append(repos, c.Inlet.Repo)
-	if c.activeProfileName == "" || audit {
+	if screenAllProfiles {
 		repos = append(repos, c.Forge.Repo)
 	}
 	for name, p := range c.Profiles {
-		if !audit && c.activeProfileName != "" && name == c.activeProfileName {
+		if !screenAllProfiles && name == c.activeProfileName {
 			continue
 		}
 		add(secretscan.RuleTenantTerm, name)
@@ -542,15 +544,18 @@ func (c *Config) tenantTerms(audit bool) []secretscan.Term {
 	if u, err := url.Parse(c.Inlet.Issuer); err == nil && c.Inlet.Issuer != "" && u.Hostname() != "" && !placeholderDomain(u.Hostname()) {
 		add(secretscan.RuleTenantTerm, u.Hostname())
 	}
-	addStore := func(s Store) {
-		add(secretscan.RuleTenantTerm, s.Bucket)
+	addStore := func(s Store, includeBucket bool) {
+		if includeBucket {
+			add(secretscan.RuleTenantTerm, s.Bucket)
+		}
 		if u, err := url.Parse(s.Endpoint); err == nil && u.Hostname() != "" {
 			add(secretscan.RuleTenantTerm, u.Hostname())
 		}
 	}
-	addStore(c.Store)
-	for _, p := range c.Profiles {
-		addStore(p.Store)
+	// With a selected profile, c.Store is a copy of that profile's store.
+	addStore(c.Store, screenAllProfiles)
+	for name, p := range c.Profiles {
+		addStore(p.Store, screenAllProfiles || name != c.activeProfileName)
 	}
 	return out
 }
