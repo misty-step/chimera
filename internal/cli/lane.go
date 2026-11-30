@@ -404,6 +404,9 @@ func runBench(c *ctx) error {
 	}
 	for _, f := range fixtures {
 		for _, lc := range m.Configs {
+			if cfg.Active != nil && m.Axes["runner"] == nil {
+				lc.Runner = "" // discard the matrix's implicit local default
+			}
 			cell, err := c.resolveCell(cfg, f, lc, deps)
 			if err != nil {
 				return err

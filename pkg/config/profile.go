@@ -8,7 +8,6 @@ import (
 	"chimera/pkg/capsule"
 )
 
-// Profile replaces, rather than merges, bindings that can route work or data.
 type Profile struct {
 	Store     Store            `yaml:"object_store"`
 	Forge     Forge            `yaml:"forge"`

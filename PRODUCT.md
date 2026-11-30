@@ -144,7 +144,7 @@ context_policy ∈ { none, push, push+pull }
   `S3_SECRET_ACCESS_KEY`, optional `S3_SESSION_TOKEN`, `FORGE_TOKEN`, or `BOAT_API_KEY` as required by the
   adapter. Boat runs with its own CLI home; optional scoped `BOAT_API_URL` and `BOAT_ORG` select its endpoint
   and wallet. Configure distinct backing stores, forges and Boat environments for independent tenants.
-  Profile selection routes trusted automation; it is not an authorization boundary for untrusted callers.
+  Profiles route trusted automation, not untrusted callers.
 - **Experiment Corpus.** The set of all Capsules is the corpus. It is append-only and populated by ordinary work
   and controlled experiments alike; there is no separate eval store.
 - **Cost** is computed from harness-reported token usage and the price table in config. If usage is not

@@ -296,7 +296,6 @@ func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (_ Workspa
 	if s.Environment == "" {
 		args = append(args, "--no-env")
 	} else {
-		// Boat grants credentials at the environment level, not per reference.
 		args = append(args, "--environment", s.Environment)
 	}
 	ws := &boatWS{bin: b.bin(), env: b.Env}

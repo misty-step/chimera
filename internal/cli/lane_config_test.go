@@ -126,8 +126,7 @@ profiles:
 			if get.code != 0 || err != nil || c.Manifest.Lane.Model != "winner" || c.Manifest.Lane.Harness != "good-agent" {
 				t.Fatalf("winning lane was not sealed: %+v %v", get, err)
 			}
-			diff, _ := os.ReadFile(filepath.Join(out, capsule.MemberDiff))
-			if strings.Contains(string(diff), "leaked") {
+			if diff, _ := os.ReadFile(filepath.Join(out, capsule.MemberDiff)); strings.Contains(string(diff), "leaked") {
 				t.Fatal("fallback inherited the failed checkout")
 			}
 			env["CHIMERA_STORE_ENDPOINT"] = "file://" + b
