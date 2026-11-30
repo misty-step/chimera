@@ -91,13 +91,7 @@ func (c *ctx) laneDeps(cfg *config.Config, store objstore.Store, root, repo stri
 	if lerr == nil {
 		deps.Env = []string{"CHIMERA_LEDGER_PATH=" + ledgerPath}
 		deps.Index = func(ctx context.Context) error {
-			l, err := ledger.Open(ctx, ledgerPath)
-			if err != nil {
-				return err
-			}
-			defer l.Close()
-			_, err = l.Index(ctx, ledger.Source{Repo: repo, RepoDir: root, Store: store, Gate: scanner})
-			return err
+			return indexLedger(ctx, ledgerPath, ledger.Source{Repo: repo, RepoDir: root, Store: store, Gate: scanner})
 		}
 		deps.Scent = func(ctx context.Context, cell lane.Cell) string {
 			if _, err := os.Stat(ledgerPath); errors.Is(err, fs.ErrNotExist) {
@@ -117,6 +111,16 @@ func (c *ctx) laneDeps(cfg *config.Config, store objstore.Store, root, repo stri
 		}
 	}
 	return deps, nil
+}
+
+func indexLedger(ctx context.Context, path string, src ledger.Source) error {
+	l, err := ledger.Open(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	_, err = l.Index(ctx, src)
+	return err
 }
 
 func price(cfg *config.Config, model string) *lane.Price {
@@ -235,6 +239,12 @@ func runRun(c *ctx) error {
 	if lr.Capsule == "" {
 		return &cliError{code: ExitError, object: "lane " + name, msg: lower(lr.Error), next: "no capsule recorded"}
 	}
+	if lr.HeadTree != "" {
+		if indexErr != nil {
+			return failed("ledger", indexErr, "capsule "+lr.Capsule+" recorded but not indexed; run 'chimera ledger index'")
+		}
+		return c.handoff(lr, f.Brief, deps)
+	}
 	res := runResult{Schema: "chimera.run/v1", Capsule: lr.Capsule, Intent: intent, Checkpoint: lr.Checkpoint, Repo: repo, BaseSHA: base,
 		Tree: lr.Tree, Lane: lr.EffectiveLane, WallMS: lr.WallMS, Timing: lr.Timing, Scope: lr.Scope, CostUSD: lr.CostUSD, Pass: lr.Pass, Verdicts: lr.Verdicts,
 		Trailers: map[string]string{gitx.TrailerIntent: intent, gitx.TrailerCapsule: lr.Capsule}}
@@ -288,7 +298,11 @@ func runRun(c *ctx) error {
 		if c.flags["apply"] == "true" {
 			next += "; not applied"
 		}
-		return &cliError{code: ExitError, object: "lane " + name, msg: fmt.Sprintf("verifier failed (%d of %d criteria)", len(failing), len(lr.Verdicts)), next: next, findings: failing}
+		judge := "verifier"
+		if lane.ExternalVerifier(lr.EffectiveLane) {
+			judge = "builder checks"
+		}
+		return &cliError{code: ExitError, object: "lane " + name, msg: fmt.Sprintf("%s failed (%d of %d criteria)", judge, len(failing), len(lr.Verdicts)), next: next, findings: failing}
 	case applyErr != nil:
 		return &cliError{code: ExitError, object: "--apply", msg: lower(applyErr.Error()), next: "capsule " + lr.Capsule + " recorded; history unchanged"}
 	case indexErr != nil:
@@ -410,6 +424,9 @@ func runBench(c *ctx) error {
 			cell, err := c.resolveCell(cfg, f, lc, deps)
 			if err != nil {
 				return err
+			}
+			if cell.UsesExternalVerifier() {
+				return usageErr("verifier", "external verification requires chimera lane or run", "nothing ran")
 			}
 			plan.Cells = append(plan.Cells, cell)
 		}

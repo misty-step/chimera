@@ -148,3 +148,56 @@ func TestM1_4_BoatTransferFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestM4_4_BadArchiveWinsOverUploadFailure(t *testing.T) {
+	dir, _ := fixture(t)
+	runner, root := boatFixture(t)
+	ws, err := runner.Provision(context.Background(), dir, "not-a-revision")
+	if ws != nil || err == nil || err.Error() != "boat archive failed" {
+		t.Fatalf("want archive failure, got %v, %v", ws, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "bx_fake0")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("sandbox not removed: %v", err)
+	}
+}
+
+func TestM4_4_OutputPathsMatchAcrossRunners(t *testing.T) {
+	ctx := context.Background()
+	boat, _ := boatFixture(t)
+	for _, r := range []Runner{Local{}, boat} {
+		t.Run(r.Name(), func(t *testing.T) {
+			dir, base := fixture(t)
+			ws, err := r.Provision(ctx, dir, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := ws.Teardown(ctx); err != nil {
+					t.Error(err)
+				}
+			})
+			for name, data := range map[string]string{"proof.txt": "flat", "nested/proof.txt": "nested"} {
+				if err := ws.Put(ctx, name, []byte(data)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, err := ws.Read(ctx, "nested/proof.txt"); err != nil || string(got) != "nested" {
+				t.Fatalf("nested path: %q (%v)", got, err)
+			}
+			if _, err := ws.Read(ctx, "missing/proof.txt"); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("nested path fell back to flat file: %v", err)
+			}
+		})
+	}
+	// No directory or SSH executable configured: validation must win.
+	for _, ws := range []Workspace{&localWS{}, &boatWS{}} {
+		for _, name := range []string{".", "../proof.txt", "/proof.txt", "nested//proof.txt"} {
+			if err := ws.Put(ctx, name, nil); err == nil || err.Error() != "invalid output path" {
+				t.Errorf("%T Put(%q): %v", ws, name, err)
+			}
+			if _, err := ws.Read(ctx, name); err == nil || err.Error() != "invalid output path" {
+				t.Errorf("%T Read(%q): %v", ws, name, err)
+			}
+		}
+	}
+}

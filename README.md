@@ -109,6 +109,28 @@ the verbs above.
 `file:///absolute/dir` for a local directory with the same write-once semantics. Lanes, harnesses, and verifiers
 are command templates in `chimera.yaml`; see [`chimera.example.yaml`](chimera.example.yaml).
 
+### External verification
+
+Set a builder's `model_family` explicitly, then configure its `verifier` with `runner: external`
+(or `harness: external`), `cross_family: true`, a different `model_family`, and the verifier's model.
+`chimera lane` exits 3 with a JSON handoff. On the coordinator, fetch the pending Capsule, apply its
+`diff.patch` to a clean checkout at `base_sha`, and compare the staged tree to `head_tree`.
+Run the independent verifier against that tree, then save its report:
+
+```json
+{
+  "capsule": "sha256:<address from handoff>",
+  "base_sha": "<base_sha from handoff>",
+  "verdicts": [
+    {"id":"[M4-4]","criterion":"greeting matches","pass":true,"evidence":"Executed sh greet.sh; stdout was hello."}
+  ]
+}
+```
+
+Run the handoff's `settle_command` (or POST its flags to `/v1/lane/settle`). It writes a new Capsule linked
+to the pending one and updates the Ledger. Settlement records failed verdicts too, returning exit 1.
+Neither handoff nor settlement applies the diff to the source worktree.
+
 ## CLI and HTTP (Milestone 3)
 
 ```sh
@@ -136,6 +158,7 @@ an agent can do everything a person can and neither surface can drift from the o
 | Action                         | Command line                                   | HTTP                                         |
 |--------------------------------|------------------------------------------------|----------------------------------------------|
 | Run a lane, a Bench            | `run`, `bench`                                 | `POST /v1/run`, `POST /v1/bench`             |
+| Settle external verdicts       | `lane settle`                                  | `POST /v1/lane/settle`                       |
 | Find and read runs             | `trail search`, `trail show`                   | `GET`/`POST /v1/trail/search`, `/v1/trail/show` |
 | Review a range                 | `trail <base>..<head> [--check] [--html dir]`  | `POST /v1/trail`                             |
 | Land (MergeTrain)              | `land enqueue`, `land status`, `land run`      | `POST /v1/land/enqueue`, `GET /v1/land/status`, `POST /v1/land/run` |

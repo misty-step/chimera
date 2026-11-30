@@ -21,3 +21,8 @@ func killProcessGroup(cmd *exec.Cmd) {
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 }
+
+func archiveBrokenPipe(err error) bool {
+	e, ok := err.(*exec.ExitError)
+	return ok && e.Sys().(syscall.WaitStatus).Signal() == syscall.SIGPIPE
+}

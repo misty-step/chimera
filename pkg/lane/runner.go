@@ -49,6 +49,8 @@ type Workspace interface {
 	Tree(ctx context.Context) (string, error)
 	// Diff returns base_sha..result in git format with full blob IDs.
 	Diff(ctx context.Context) ([]byte, error)
+	// HeadTree returns the post-image tree ID from the private index built by Diff.
+	HeadTree(ctx context.Context) (string, error)
 	Teardown(ctx context.Context) error
 }
 
@@ -196,10 +198,10 @@ func (w *localWS) Dir() string    { return w.tree }
 func (w *localWS) OutDir() string { return w.out }
 
 func (w *localWS) Put(_ context.Context, name string, data []byte) error {
-	if !fs.ValidPath(name) {
+	if !fs.ValidPath(name) || name == "." {
 		return fmt.Errorf("invalid output path")
 	}
-	dst := filepath.Join(w.out, name)
+	dst := filepath.Join(w.out, filepath.FromSlash(name))
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return fmt.Errorf("cannot create output directory")
 	}
@@ -210,7 +212,10 @@ func (w *localWS) Put(_ context.Context, name string, data []byte) error {
 }
 
 func (w *localWS) Read(_ context.Context, name string) ([]byte, error) {
-	return os.ReadFile(filepath.Join(w.out, filepath.Base(name)))
+	if !fs.ValidPath(name) || name == "." {
+		return nil, fmt.Errorf("invalid output path")
+	}
+	return os.ReadFile(filepath.Join(w.out, filepath.FromSlash(name)))
 }
 
 func (w *localWS) Exec(ctx context.Context, argv, env []string, timeout time.Duration) ExecResult {
@@ -242,6 +247,11 @@ func (w *localWS) Diff(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	return gitx.RunInput(ctx, w.tree, nil, env, diffArgs(w.base)...)
+}
+
+func (w *localWS) HeadTree(ctx context.Context) (string, error) {
+	out, err := gitx.RunInput(ctx, w.tree, nil, []string{"GIT_INDEX_FILE=" + filepath.Join(w.root, "diff.index")}, "write-tree")
+	return strings.TrimSpace(string(out)), err
 }
 
 func (w *localWS) Teardown(ctx context.Context) error {
@@ -278,12 +288,13 @@ func (b Boat) bin() string {
 }
 
 var boatIDRE = regexp.MustCompile(`^bx_[A-Za-z0-9]+$`)
+var gitObjectID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 const boatRoot = "chimera-lane"
 
 type boatWS struct {
-	bin, id, home, cliHome string
-	env                    []string
+	bin, id, home, cliHome, base string
+	env                          []string
 }
 
 // Provision creates a sandbox and seeds it with the tree at baseSHA.
@@ -356,8 +367,10 @@ func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (_ Workspa
 		return nil, err
 	}
 	seed := "cd " + boatRoot + "/tree && git init -q && git add -A && " +
-		"git -c user.name=chimera -c user.email=chimera@example.com commit -q --allow-empty -m base"
-	if r := ws.sh(ctx, 5*time.Minute, seed); r.ExitCode != 0 || r.Err != "" {
+		"git -c user.name=chimera -c user.email=chimera@example.com commit -q --allow-empty -m base && git rev-parse HEAD"
+	r := ws.sh(ctx, 5*time.Minute, seed)
+	ws.base = lastLine(r.Stdout)
+	if r.ExitCode != 0 || r.Err != "" || !gitObjectID.MatchString(ws.base) {
 		return fail("seed")
 	}
 	return ws, nil
@@ -387,16 +400,15 @@ func (w *boatWS) uploadTree(ctx context.Context, repoDir, baseSHA string) error 
 	result := w.shWithStdin(ctx, 0, "tar -xzf - -C "+boatRoot+"/tree", reader)
 	reader.Close()
 	uploadFailed := result.ExitCode != 0 || result.Err != ""
-	if uploadFailed {
-		cancel() // Don't leave the archive producer running if SSH stops reading.
-	}
 	archiveErr := archive.Wait()
 	killProcessGroup(archive)
+	// Closing the reader unblocks Git on a failed upload. A broken pipe
+	// caused by SSH exiting is an upload failure, not a bad archive.
+	if archiveErr != nil && !(uploadFailed && archiveBrokenPipe(archiveErr)) {
+		return fmt.Errorf("boat archive failed")
+	}
 	if uploadFailed {
 		return fmt.Errorf("boat upload failed")
-	}
-	if archiveErr != nil {
-		return fmt.Errorf("boat archive failed")
 	}
 	return nil
 }
@@ -421,7 +433,7 @@ func (w *boatWS) Dir() string    { return w.home + "/" + boatRoot + "/tree" }
 func (w *boatWS) OutDir() string { return w.home + "/" + boatRoot + "/out" }
 
 func (w *boatWS) Put(ctx context.Context, name string, data []byte) error {
-	if !fs.ValidPath(name) {
+	if !fs.ValidPath(name) || name == "." {
 		return fmt.Errorf("invalid output path")
 	}
 	dst := boatRoot + "/out/" + filepath.ToSlash(name)
@@ -437,7 +449,7 @@ func (w *boatWS) Put(ctx context.Context, name string, data []byte) error {
 }
 
 func (w *boatWS) Read(ctx context.Context, name string) ([]byte, error) {
-	if !fs.ValidPath(name) {
+	if !fs.ValidPath(name) || name == "." {
 		return nil, fmt.Errorf("invalid output path")
 	}
 	p := shellQuote(boatRoot + "/out/" + filepath.ToSlash(name))
@@ -483,10 +495,10 @@ func (w *boatWS) Tree(ctx context.Context) (string, error) {
 
 func (w *boatWS) Diff(ctx context.Context) ([]byte, error) {
 	var quoted []string
-	for _, a := range diffArgs("HEAD") {
+	for _, a := range diffArgs(w.base) {
 		quoted = append(quoted, shellQuote(a))
 	}
-	script := "cd " + boatRoot + "/tree && export GIT_INDEX_FILE=\"$PWD/../diff.index\" && git read-tree HEAD && git add -A && git " + strings.Join(quoted, " ")
+	script := "cd " + boatRoot + "/tree && export GIT_INDEX_FILE=\"$PWD/../diff.index\" && git read-tree " + w.base + " && git add -A && git " + strings.Join(quoted, " ")
 	r := w.sh(ctx, 5*time.Minute, script)
 	if r.ExitCode != 0 || r.Err != "" {
 		return nil, fmt.Errorf("boat ssh failed")
@@ -495,6 +507,14 @@ func (w *boatWS) Diff(ctx context.Context) ([]byte, error) {
 		return nil, fmt.Errorf("diff exceeds the %d MiB transfer cap", maxOutput>>20)
 	}
 	return r.Stdout, nil
+}
+
+func (w *boatWS) HeadTree(ctx context.Context) (string, error) {
+	r := w.sh(ctx, time.Minute, "cd "+boatRoot+"/tree && GIT_INDEX_FILE=\"$PWD/../diff.index\" git write-tree")
+	if r.ExitCode != 0 || r.Err != "" || r.StdoutTruncated {
+		return "", fmt.Errorf("boat write-tree failed")
+	}
+	return lastLine(r.Stdout), nil
 }
 
 func (w *boatWS) Teardown(ctx context.Context) error {
