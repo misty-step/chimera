@@ -453,7 +453,7 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 			if res != nil {
 				res.Warning = fmt.Sprintf("runner %s: %s", runner.Name(), terr)
 			} else {
-				err = fmt.Errorf("runner %s: %v (cleanup: %w)", runner.Name(), err, terr)
+				err = fmt.Errorf("runner %s: %w (cleanup: %w)", runner.Name(), err, terr)
 			}
 		}
 	}()

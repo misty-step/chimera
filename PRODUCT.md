@@ -130,7 +130,8 @@ context_policy ∈ { none, push, push+pull }
   takes no snapshots, and issues `delete --yes` for the returned sandbox ID even on cancellation. Local worktrees cannot enforce those bindings or restrict the network. A
   nested agent verifier is terminal and shares the builder's sandbox so it can judge the resulting tree.
 - Fallbacks replace top-level fields in order, each on a fresh checkout. A harness signals retry on
-  quota (exit 75) or refusal (exit 77); the Capsule records the effective attempt.
+  quota (exit 75) or refusal (exit 77), even if tearing down that attempt also reports an error.
+  The Capsule records the effective attempt.
 - `chimera bench --matrix <file>` freezes fixtures `(repo, base_sha, task_brief, verifier)` and fans out `K`
   identical-start lanes over the cross product of any LaneConfig axes. Every lane is a tagged Capsule
   (`bench:<id>`, `cell:<hash>`, `k:<n>`). Supply a verifier on the lane or fixture, not both.
@@ -365,6 +366,11 @@ timing:
   `CHIMERA_SERVE_TOKEN`, `CHIMERA_INLET_TOKEN`, `CHIMERA_SENTRY_DSN`). A config file containing a secret-shaped
   value is a load error. Every one of them is a gate term, and none is passed to a harness, a verifier, or a
   classifier.
+- Local harnesses, verifiers, and classifiers do not inherit `CHIMERA_PROFILE_*` or `BOAT_API_KEY`.
+  The Boat control-plane CLI uses only its configured credentials when a profile is selected.
+- Selecting a profile changes adapter credentials, not screening: ambient and configured profile secrets
+  remain gate terms, including with a file store and Git forge. Store buckets, store endpoint hosts, and
+  forge repository owners from unselected profiles are also included in the tenant-leak denylist.
 - Every tenant value in the loaded config is automatically part of the tenant-leak denylist.
 
 ---
