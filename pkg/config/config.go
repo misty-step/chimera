@@ -29,10 +29,11 @@ const FileName = "chimera.yaml"
 
 // Config mirrors chimera.example.yaml. Unknown keys are a load error.
 type Config struct {
-	Profiles       map[string]Profile `yaml:"profiles"`
-	Active         *Profile           `yaml:"-"`
-	BoatEnv        []string           `yaml:"-"`
-	profileSecrets []string           // screening only: profile credentials and superseded ambient values
+	Profiles          map[string]Profile `yaml:"profiles"`
+	Active            *Profile           `yaml:"-"`
+	BoatEnv           []string           `yaml:"-"`
+	activeProfileName string
+	profileSecrets    []string // screening only: profile credentials and superseded ambient values
 
 	Tenant    Tenant                    `yaml:"tenant"`
 	Store     Store                     `yaml:"store"`
@@ -475,16 +476,16 @@ const minDerivedTerm = 3
 // derivedTerms returns the standalone identifiers hidden inside tenant
 // values: the domain of each owner email and the owner segment of each
 // repository. Placeholders are skipped.
-func (c *Config) derivedTerms() []string {
+func derivedTerms(emails, repos []string) []string {
 	var out []string
-	for _, e := range c.Tenant.OwnerEmails {
+	for _, e := range emails {
 		if i := strings.LastIndexByte(e, '@'); i >= 0 {
 			if d := strings.TrimSpace(e[i+1:]); len(d) >= minDerivedTerm && !placeholderDomain(d) {
 				out = append(out, d)
 			}
 		}
 	}
-	for _, r := range c.repoValues() {
+	for _, r := range repos {
 		segs := strings.Split(strings.Trim(strings.TrimSuffix(strings.TrimSpace(r), ".git"), "/"), "/")
 		if len(segs) < 2 {
 			continue
@@ -496,34 +497,47 @@ func (c *Config) derivedTerms() []string {
 	return out
 }
 
-// repoValues lists every repository named anywhere in the config.
-func (c *Config) repoValues() []string {
-	out := append([]string{}, c.Tenant.Repos...)
-	repos := []string{c.Forge.Repo, c.Inlet.Repo}
-	for _, p := range c.Profiles {
-		repos = append(repos, p.Forge.Repo)
-	}
-	for _, r := range repos {
-		if r != "" {
-			out = append(out, r)
-		}
-	}
-	return out
+// TenantTerms returns the runtime gate's terms. The active profile's name
+// and forge repo are not sources of forbidden terms for its own runtime.
+func (c *Config) TenantTerms() []secretscan.Term {
+	return c.tenantTerms(false)
 }
 
-// TenantTerms returns every tenant-identifying value in the loaded config, the
-// standalone identifiers derived from them (email domains, repository owners),
-// plus configured secret values. These join the tenant-leak denylist automatically.
-func (c *Config) TenantTerms() []secretscan.Term {
+// AuditTenantTerms returns terms for repository audits, including the
+// selected profile's identity.
+func (c *Config) AuditTenantTerms() []secretscan.Term {
+	return c.tenantTerms(true)
+}
+
+func (c *Config) tenantTerms(audit bool) []secretscan.Term {
 	var out []secretscan.Term
 	add := func(rule string, vs ...string) {
 		for _, v := range vs {
 			out = append(out, secretscan.Term{Value: v, Rule: rule})
 		}
 	}
+	// The scanner keeps the first rule for duplicate literals. Prefer
+	// configured credentials over implicitly derived tenant terms.
+	for _, k := range SecretEnv {
+		add(secretscan.RuleConfiguredSecret, c.Secrets[k])
+	}
+	add(secretscan.RuleConfiguredSecret, c.profileSecrets...)
+
+	repos := append([]string{}, c.Tenant.Repos...)
+	repos = append(repos, c.Inlet.Repo)
+	if c.activeProfileName == "" || audit {
+		repos = append(repos, c.Forge.Repo)
+	}
+	for name, p := range c.Profiles {
+		if !audit && c.activeProfileName != "" && name == c.activeProfileName {
+			continue
+		}
+		add(secretscan.RuleTenantTerm, name)
+		repos = append(repos, p.Forge.Repo)
+	}
 	add(secretscan.RuleTenantTerm, c.Tenant.OwnerEmails...)
-	add(secretscan.RuleTenantTerm, c.repoValues()...)
-	add(secretscan.RuleTenantTerm, c.derivedTerms()...)
+	add(secretscan.RuleTenantTerm, repos...)
+	add(secretscan.RuleTenantTerm, derivedTerms(c.Tenant.OwnerEmails, repos)...)
 	// The identity provider's host names the operator as surely as a bucket does.
 	if u, err := url.Parse(c.Inlet.Issuer); err == nil && c.Inlet.Issuer != "" && u.Hostname() != "" && !placeholderDomain(u.Hostname()) {
 		add(secretscan.RuleTenantTerm, u.Hostname())
@@ -538,10 +552,6 @@ func (c *Config) TenantTerms() []secretscan.Term {
 	for _, p := range c.Profiles {
 		addStore(p.Store)
 	}
-	for _, k := range SecretEnv {
-		add(secretscan.RuleConfiguredSecret, c.Secrets[k])
-	}
-	add(secretscan.RuleConfiguredSecret, c.profileSecrets...)
 	return out
 }
 

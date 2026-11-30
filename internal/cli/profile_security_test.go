@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"chimera/pkg/capsule"
+	"chimera/pkg/objstore"
 	"chimera/pkg/secretscan"
 )
 
@@ -97,6 +99,118 @@ func TestM4_2_LintScreensUnselectedProfileTerms(t *testing.T) {
 		r := run(t, repo, nil, "--config", cfg, "--profile", "acme-b", "--json", "lint", "tenant-leak", "probe.txt")
 		if r.code != 1 || !strings.Contains(r.stdout, secretscan.RuleTenantTerm) || strings.Contains(r.stdout+r.stderr, term) {
 			t.Fatalf("lint did not screen the unselected profile term without echoing it (exit %d)", r.code)
+		}
+	}
+}
+
+func TestM4_2_RuntimeGateIsolatesOtherProfiles(t *testing.T) {
+	const (
+		profileA = "sample-team"
+		repoA    = "sample-team/widget"
+		profileB = "sample-lab"
+		ownerB   = "example-labs"
+		repoB    = "example-labs/gadget"
+	)
+	repo, baseConfig, _ := laneFixture(t)
+	base, err := os.ReadFile(baseConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	writeFiles(t, state, map[string]string{"denylist": "# initially empty\n"})
+	cfg := writeConfig(t, string(base)+fmt.Sprintf(`
+tenant:
+  denylist_file: '%[1]s/denylist'
+profiles:
+  %[3]s:
+    object_store: {endpoint: 'file://%[1]s/a'}
+    forge: {kind: git, dir: '%[2]s', repo: '%[4]s'}
+    sandbox: {runner: local}
+    lane: good
+  %[5]s:
+    object_store: {endpoint: 'file://%[1]s/b'}
+    forge: {kind: git, dir: '%[2]s', repo: '%[6]s'}
+    sandbox: {runner: local}
+    lane: good
+`, state, repo, profileA, repoA, profileB, repoB))
+
+	invoke := func(profile string, env map[string]string, args ...string) result {
+		t.Helper()
+		global := []string{"--config", cfg, "--json"}
+		if profile != "" {
+			global = append(global, "--profile", profile)
+		}
+		return run(t, repo, env, append(global, args...)...)
+	}
+	laneRun := func(profile string, env map[string]string, prompt, brief, target string) result {
+		t.Helper()
+		spec, err := json.Marshal(capsule.LaneConfig{Harness: "good-agent", Model: "example-model", Prompt: prompt})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return invoke(profile, env, "run", "--intent", fxIntent, "--lane-json", string(spec), "--brief", brief, "--repo", target)
+	}
+	assertRefused := func(t *testing.T, r result, value, rule string) {
+		t.Helper()
+		if r.code != ExitError || !strings.Contains(r.stdout, rule) || strings.Contains(strings.ToLower(r.stdout+r.stderr), strings.ToLower(value)) {
+			t.Fatalf("expected a safe %s refusal (exit %d)", rule, r.code)
+		}
+	}
+	for _, tc := range []struct {
+		profile, target, store string
+		foreign                []string
+	}{
+		{profileA, repoA, "a", []string{profileB, ownerB, repoB}},
+		{profileB, repoB, "b", []string{profileA, repoA}},
+	} {
+		t.Run(tc.profile, func(t *testing.T) {
+			own := tc.profile + " and " + tc.target
+			r := laneRun(tc.profile, nil, "Review "+own, "Triage "+own, tc.target)
+			var got runResult
+			if r.code != ExitOK || json.Unmarshal([]byte(r.stdout), &got) != nil ||
+				!got.Pass || got.Repo != tc.target || got.Lane.Prompt != "Review "+own || got.Capsule == "" {
+				t.Fatalf("own profile identity did not pass the runtime gate (exit %d)", r.code)
+			}
+			push := func(value string, env map[string]string) result {
+				t.Helper()
+				dir := t.TempDir()
+				writeFiles(t, dir, map[string]string{"proof/notes.txt": value + "\n"})
+				checkpoint, err := capsule.NewCheckpoint(time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := capsule.Pack(dir, capsule.Meta{Intent: fxIntent, Checkpoint: checkpoint, Repo: tc.target}); err != nil {
+					t.Fatal(err)
+				}
+				return invoke(tc.profile, env, "capsule", "push", dir)
+			}
+			for _, term := range tc.foreign {
+				assertRefused(t, laneRun(tc.profile, nil, term, "Review", tc.target), term, secretscan.RuleTenantTerm)
+				assertRefused(t, laneRun(tc.profile, nil, "Review", term, tc.target), term, secretscan.RuleTenantTerm)
+				assertRefused(t, laneRun(tc.profile, nil, "Review", "Review", term), term, secretscan.RuleTenantTerm)
+				assertRefused(t, push(term, nil), term, secretscan.RuleTenantTerm)
+			}
+
+			env := map[string]string{"CHIMERA_FORGE_TOKEN": tc.profile}
+			assertRefused(t, laneRun(tc.profile, env, tc.profile, "Review", tc.target), tc.profile, secretscan.RuleConfiguredSecret)
+			assertRefused(t, push(tc.profile, env), tc.profile, secretscan.RuleConfiguredSecret)
+			writeFiles(t, state, map[string]string{"denylist": strings.ToUpper(tc.profile) + "\n"})
+			assertRefused(t, laneRun(tc.profile, nil, "Review", tc.profile, tc.target), tc.profile, secretscan.RuleDenylistTerm)
+			assertRefused(t, push(tc.profile, nil), tc.profile, secretscan.RuleDenylistTerm)
+			writeFiles(t, state, map[string]string{"denylist": "# reset\n"})
+
+			all, err := capsule.List(context.Background(), objstore.NewDir(filepath.Join(state, tc.store)))
+			if err != nil || len(all) != 1 || string(all[0]) != got.Capsule {
+				t.Fatal("only the successful run should have stored a Capsule")
+			}
+		})
+	}
+
+	// Auditing under a profile still screens both its own and other identities.
+	for _, profile := range []string{"", profileA, profileB} {
+		for _, term := range []string{profileA, repoA, profileB, ownerB, repoB} {
+			writeFiles(t, repo, map[string]string{"probe.txt": term + "\n"})
+			assertRefused(t, invoke(profile, nil, "lint", "tenant-leak", "probe.txt"), term, secretscan.RuleTenantTerm)
 		}
 	}
 }

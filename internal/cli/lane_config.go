@@ -57,6 +57,12 @@ func sameSandbox(a, b *capsule.Sandbox) bool {
 }
 
 func (c *ctx) resolveCell(cfg *config.Config, f lane.Fixture, lc capsule.LaneConfig, deps lane.Deps) (cell lane.Cell, err error) {
+	// Screen caller-supplied input before it can reach a harness or runner.
+	for _, input := range []struct{ field, value string }{{"brief", f.Brief}, {"repo", f.Repo}} {
+		if findings := deps.Gate.ScanText(input.field, input.value); len(findings) > 0 {
+			return cell, &cliError{code: ExitError, object: input.field, msg: "secret gate refused the " + input.field, next: "nothing ran", findings: findings}
+		}
+	}
 	if cfg.Active != nil {
 		bound := cfg.Active.Sandbox
 		if (lc.Runner != "" && lc.Runner != bound.Runner) || (lc.Sandbox != nil && !sameSandbox(lc.Sandbox, bound)) {

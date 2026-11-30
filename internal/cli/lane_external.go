@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strings"
 
 	"chimera/pkg/capsule"
@@ -20,7 +19,7 @@ var settleFlags = []flagSpec{
 	flagJSON,
 }
 
-func (c *ctx) handoff(lr lane.LaneReport, brief string, gate *secretscan.Scanner, terms []secretscan.Term) error {
+func (c *ctx) handoff(lr lane.LaneReport, brief string, gate *secretscan.Scanner) error {
 	if _, err := capsule.ParseAddress(lr.Capsule); err != nil {
 		return failed("handoff", fmt.Errorf("invalid capsule address"), "no handoff emitted")
 	}
@@ -34,19 +33,8 @@ func (c *ctx) handoff(lr lane.LaneReport, brief string, gate *secretscan.Scanner
 	cmd := "chimera lane settle --capsule " + lr.Capsule + " --verdicts verdicts.json --json"
 	for _, flag := range []string{"config", "profile"} {
 		if value := c.flags[flag]; value != "" {
-			argGate := gate
-			if flag == "profile" {
-				// Config loading already validated this selector. Its exact name
-				// may also be a tenant term (e.g. the forge repo owner). Exclude
-				// only that tenant term, only for this argv value. Filter before
-				// scanner deduplication so a same-value credential or explicit
-				// denylist entry still blocks the handoff.
-				argGate = secretscan.New(slices.DeleteFunc(slices.Clone(terms), func(term secretscan.Term) bool {
-					return term.Rule == secretscan.RuleTenantTerm && strings.EqualFold(strings.TrimSpace(term.Value), value)
-				}))
-			}
-			if len(argGate.ScanText("settle_command", value)) != 0 {
-				return failed("handoff", fmt.Errorf("secret gate refused the settle command"), recorded)
+			if findings := gate.ScanText("settle_command", value); len(findings) != 0 {
+				return &cliError{code: ExitError, object: "handoff", msg: "secret gate refused the settle command", next: recorded, findings: findings}
 			}
 			cmd += " --" + flag + " '" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 		}

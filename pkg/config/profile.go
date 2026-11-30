@@ -83,6 +83,7 @@ func (c *Config) selectProfile(name string, env Env) error {
 		return fail("unknown profile sandbox runner")
 	}
 	p.Forge.Dir = expandHome(p.Forge.Dir, env("HOME"))
+	c.activeProfileName = name
 	c.Active, c.Store, c.Forge, c.Land = &p, p.Store, p.Forge, p.Land
 	c.Inlet, c.Tenant.Repos = Inlet{}, nil
 	return nil

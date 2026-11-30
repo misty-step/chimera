@@ -64,3 +64,13 @@ func TestM1_1_InvalidConfigIsLoadError(t *testing.T) {
 		}
 	}
 }
+
+func TestM4_2_NoSelectionDoesNotSkipUnnamedProfileTerms(t *testing.T) {
+	cfg := Config{Profiles: map[string]Profile{"": {Forge: Forge{Repo: "sample-team/widget"}}}}
+	for _, term := range cfg.TenantTerms() {
+		if term.Value == "sample-team" {
+			return
+		}
+	}
+	t.Fatal("no selection must not exempt a profile with an empty map key")
+}
