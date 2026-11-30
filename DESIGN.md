@@ -26,6 +26,14 @@ chimera <verb> [args]                       # top-level verbs only: run, bench, 
   two positionals.
 - `--help` is generated from the same table that defines the command and fits in 24 lines.
 
+- `chimera run` and `chimera lane` accept one of `--lane <name>`, `--lane-file <path>` (JSON/YAML),
+  or `--lane-json <json>`. HTTP `POST /v1/run` accepts the same names in `flags`; `lane-file` is
+  relative to the server's working directory, not the caller's.
+- `chimera bench --matrix <file>` uses `axes` mapping LaneConfig field names or dotted paths
+  (such as `sandbox.environment`) to lists of alternatives. A list-valued field takes one list
+  per alternative, for example `skills: [[review], [review, test]]`. `system_prompt`, `reasoning`,
+  `model`, `harness`, `mcps`, and `tools` use the same product. Each Capsule records the full cell config.
+
 ### 1.2 Streams and formats
 
 - **stdout is data. stderr is everything else.** Progress, warnings, and hints never touch stdout.
