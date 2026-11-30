@@ -155,8 +155,12 @@ context_policy ∈ { none, push, push+pull }
   different `model_family` values for builder and verifier. `chimera lane` and `chimera run` use the configured
   builder runner. After a successful builder, Ring-0 check, and teardown, the run stores the builder Capsule
   tagged `verifier:pending_external` and exits 3 with a JSON handoff. It contains the base commit, post-image
-  Git tree, verifier config, brief, Capsule address, and exact settle command. `--apply` does not apply pending
-  work. Bench matrices do not accept external verifiers.
+  Git tree, verifier config, brief, Capsule address, and exact settle command, including an explicit
+  `--config` path and selected `--profile` when supplied. For the profile argument only, an exact match
+  to a tenant term is allowed: the validated selector may also be the repository owner. Built-in secret
+  rules, configured credentials and explicit denylist entries still apply to that argument. The Capsule
+  and brief receive no exception. `--apply` does not apply pending work. Bench matrices do not accept
+  external verifiers.
 - The coordinator fetches the Capsule and reviews the diff applied at its exact base. It submits
   `chimera lane settle --capsule <address> --verdicts <file>` with a JSON report
   `{capsule, base_sha, verdicts:[{id, criterion, pass, evidence}]}`. Both bindings must match the verified

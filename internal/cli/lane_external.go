@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"chimera/pkg/capsule"
 	"chimera/pkg/lane"
 	"chimera/pkg/ledger"
+	"chimera/pkg/secretscan"
 )
 
 var settleFlags = []flagSpec{
@@ -18,12 +20,33 @@ var settleFlags = []flagSpec{
 	flagJSON,
 }
 
-func (c *ctx) handoff(lr lane.LaneReport, brief string, deps lane.Deps) error {
+func (c *ctx) handoff(lr lane.LaneReport, brief string, gate *secretscan.Scanner, terms []secretscan.Term) error {
+	if _, err := capsule.ParseAddress(lr.Capsule); err != nil {
+		return failed("handoff", fmt.Errorf("invalid capsule address"), "no handoff emitted")
+	}
+	if len(gate.ScanText("capsule", lr.Capsule)) != 0 {
+		return failed("handoff", fmt.Errorf("secret gate refused the capsule address"), "no handoff emitted")
+	}
+	recorded := "capsule " + lr.Capsule + " recorded"
+	if len(gate.ScanText("brief", brief)) != 0 {
+		return failed("handoff", fmt.Errorf("secret gate refused the brief"), recorded)
+	}
 	cmd := "chimera lane settle --capsule " + lr.Capsule + " --verdicts verdicts.json --json"
 	for _, flag := range []string{"config", "profile"} {
 		if value := c.flags[flag]; value != "" {
-			if len(deps.Gate.ScanText("settle_command", value)) != 0 {
-				return failed("handoff", fmt.Errorf("secret gate refused the settle command"), "capsule "+lr.Capsule+" recorded")
+			argGate := gate
+			if flag == "profile" {
+				// Config loading already validated this selector. Its exact name
+				// may also be a tenant term (e.g. the forge repo owner). Exclude
+				// only that tenant term, only for this argv value. Filter before
+				// scanner deduplication so a same-value credential or explicit
+				// denylist entry still blocks the handoff.
+				argGate = secretscan.New(slices.DeleteFunc(slices.Clone(terms), func(term secretscan.Term) bool {
+					return term.Rule == secretscan.RuleTenantTerm && strings.EqualFold(strings.TrimSpace(term.Value), value)
+				}))
+			}
+			if len(argGate.ScanText("settle_command", value)) != 0 {
+				return failed("handoff", fmt.Errorf("secret gate refused the settle command"), recorded)
 			}
 			cmd += " --" + flag + " '" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 		}
