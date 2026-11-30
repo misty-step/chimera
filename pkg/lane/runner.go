@@ -14,10 +14,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"chimera/pkg/capsule"
 	"chimera/pkg/gitx"
 )
 
@@ -247,6 +249,7 @@ func (w *localWS) Teardown(ctx context.Context) error {
 // interaction is one invocation of Command: new, ssh, scp, delete.
 type Boat struct {
 	Command string // executable name; "boat" when empty
+	sandbox *capsule.Sandbox
 }
 
 func (Boat) Name() string { return "boat" }
@@ -277,7 +280,21 @@ func (b Boat) cli(ctx context.Context, timeout time.Duration, args ...string) Ex
 // archive is copied over and committed, so the remote tree hash equals the
 // local one and diffs carry the same blob IDs.
 func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (Workspace, error) {
-	created := b.cli(ctx, 10*time.Minute, "new", "--json")
+	args := []string{"new", "--json"}
+	if s := b.sandbox; s != nil {
+		if s.Environment != "" {
+			args = append(args, "--environment", s.Environment)
+		} else {
+			args = append(args, "--no-env")
+		}
+		if s.NetworkPolicy != "" {
+			args = append(args, "--network", s.NetworkPolicy)
+		}
+		if s.TTLSec > 0 {
+			args = append(args, "--ttl", strconv.Itoa(s.TTLSec))
+		}
+	}
+	created := b.cli(ctx, 10*time.Minute, args...)
 	id := boatIDRE.FindString(string(created.Stdout))
 	if created.ExitCode != 0 || created.Err != "" || id == "" {
 		return nil, fmt.Errorf("boat new failed")

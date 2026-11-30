@@ -19,6 +19,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"chimera/pkg/capsule"
 	"chimera/pkg/obslint"
 	"chimera/pkg/secretscan"
 )
@@ -85,15 +86,7 @@ type Verifier struct {
 }
 
 // Lane is a named LaneConfig (PRODUCT.md §2.2).
-type Lane struct {
-	Model         string `yaml:"model"`
-	Harness       string `yaml:"harness"`
-	Skill         string `yaml:"skill"`
-	Prompt        string `yaml:"prompt"`
-	Effort        string `yaml:"effort"`
-	ContextPolicy string `yaml:"context_policy"`
-	Runner        string `yaml:"runner"`
-}
+type Lane = capsule.LaneConfig
 
 type Price struct {
 	InputPerMTok  float64 `yaml:"input_per_mtok"`

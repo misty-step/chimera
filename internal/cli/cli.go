@@ -268,10 +268,14 @@ var commands = []*command{
 		Path: []string{"run"}, Summary: "run one lane (a bench of K=1) and record its capsule",
 		Detail: []string{
 			"Provisions a sandbox at --base, runs the lane's harness then the verifier,",
-			"and pushes a capsule: transcript, diff, verdicts. Prints the address and the",
-			"two trailers. Git history is untouched unless --apply. Exits 1 on a FAIL.",
+			"Pushes a capsule. Git history is untouched unless --apply. Exits 1 on a FAIL.",
 		},
-		Flags: []flagSpec{flagIntent, flagLane, flagVerifier, flagBrief, flagBase, flagRepo, flagApply, flagMessage, flagJSON},
+		Flags: runFlags,
+		Run:   runRun,
+	},
+	{
+		Path: []string{"lane"}, Summary: "run one declarative lane and record its capsule",
+		Flags: runFlags,
 		Run:   runRun,
 	},
 	{

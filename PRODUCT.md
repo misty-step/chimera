@@ -98,7 +98,12 @@ cas/sha256-<hex>/
 A **Lane** is `(Intent, LaneConfig) → Capsule` on an isolated, ephemeral sandbox.
 
 ```text
-LaneConfig = { model, harness, skill, prompt, effort, context_policy, runner }
+LaneConfig = {
+  harness, model, reasoning, system_prompt, prompt,
+  skills[], mcps[{name, command | url, args?, env_refs?}], tools[],
+  sandbox: {runner, environment, creds[], network_policy, ttl_sec},
+  context_policy, verifier, fallbacks[]
+}
 context_policy ∈ { none, push, push+pull }
 ```
 
@@ -107,8 +112,21 @@ context_policy ∈ { none, push, push+pull }
   harness command, executes the verifier, collects artifacts, and tears down. Adapters: `local` (temporary git
   worktree, for development and tests) and `boat` (remote ephemeral sandbox via its CLI). Harness and verifier
   are command templates from config; Chimera does not embed any agent.
-- The **verifier** is a command run inside the sandbox after the harness. It writes `verdicts.json`; if it does
-  not, its exit code becomes a single criterion. A verifier that exceeds its timeout fails.
+- `effort`, `skill`, and top-level `runner` remain compatible aliases. The expanded spec is screened as
+  decoded data before provisioning, including nested verifiers and fallback overrides. Credential and MCP
+  environment references are names only, never embedded values.
+- The **verifier** can be a command string or a nested LaneConfig. It judges the harness's resulting tree
+  and writes `verdicts.json`; otherwise its exit code becomes a criterion. A timeout fails. With
+  `cross_family: true` the nested spec must have a different model family. Set `model_family` explicitly
+  or use a model identifier whose first segment (before `-`, `/`, `:`, `.`, or `_`) names its family.
+- Harnesses read the canonical spec from `CHIMERA_LANE_FILE` (also `{{.LaneFile}}`). Harness adapters
+  apply the system prompt, skills, MCPs and tools; Chimera does not install them. MCP `env_refs` maps
+  an environment variable name to a credential reference.
+- Named sandbox environments provide credentials; the spec identifies references, not a selective grant
+  within an environment. Local worktrees cannot enforce those bindings or restrict the network. A
+  nested agent verifier is terminal and shares the builder's sandbox so it can judge the resulting tree.
+- Fallbacks replace top-level fields in order, each on a fresh checkout. A harness signals retry on
+  quota (exit 75) or refusal (exit 77); the Capsule records the effective attempt.
 - `chimera bench --matrix <file>` freezes fixtures `(repo, base_sha, task_brief, verifier)` and fans out `K`
   identical-start lanes over the cross product of any LaneConfig axes. Every lane is a tagged Capsule
   (`bench:<id>`, `cell:<hash>`, `k:<n>`).

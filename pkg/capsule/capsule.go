@@ -28,13 +28,23 @@ const Schema = "chimera.capsule/v1"
 
 // LaneConfig is the full lane description recorded in every Capsule.
 type LaneConfig struct {
-	Model         string `json:"model" yaml:"model"`
-	Harness       string `json:"harness" yaml:"harness"`
-	Skill         string `json:"skill" yaml:"skill"`
-	Prompt        string `json:"prompt" yaml:"prompt"`
-	Effort        string `json:"effort" yaml:"effort"`
-	ContextPolicy string `json:"context_policy" yaml:"context_policy"`
-	Runner        string `json:"runner" yaml:"runner"`
+	Model         string           `json:"model" yaml:"model"`
+	Harness       string           `json:"harness" yaml:"harness"`
+	Skill         string           `json:"skill" yaml:"skill"`
+	Prompt        string           `json:"prompt" yaml:"prompt"`
+	Effort        string           `json:"effort" yaml:"effort"`
+	ContextPolicy string           `json:"context_policy" yaml:"context_policy"`
+	Runner        string           `json:"runner" yaml:"runner"`
+	ModelFamily   string           `json:"model_family,omitempty" yaml:"model_family,omitempty"`
+	CrossFamily   bool             `json:"cross_family,omitempty" yaml:"cross_family,omitempty"`
+	Reasoning     string           `json:"reasoning,omitempty" yaml:"reasoning,omitempty"`
+	SystemPrompt  string           `json:"system_prompt,omitempty" yaml:"system_prompt,omitempty"`
+	Skills        []string         `json:"skills,omitempty" yaml:"skills,omitempty"`
+	MCPs          []MCP            `json:"mcps,omitempty" yaml:"mcps,omitempty"`
+	Tools         []string         `json:"tools,omitempty" yaml:"tools,omitempty"`
+	Sandbox       *Sandbox         `json:"sandbox,omitempty" yaml:"sandbox,omitempty"`
+	Verifier      *VerifierConfig  `json:"verifier,omitempty" yaml:"verifier,omitempty"`
+	Fallbacks     []map[string]any `json:"fallbacks,omitempty" yaml:"fallbacks,omitempty"`
 }
 
 // Member is one file of the bundle other than capsule.json.
