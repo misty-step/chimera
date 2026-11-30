@@ -39,7 +39,7 @@ func runLintTenantLeak(c *ctx) error {
 	if err != nil {
 		return &cliError{code: ExitError, object: "denylist file", msg: strings.TrimPrefix(err.Error(), "denylist file "), next: "nothing scanned"}
 	}
-	scanner := secretscan.New(append(cfg.TenantTerms(), deny...))
+	scanner := secretscan.New(append(deny, cfg.AuditTenantTerms()...))
 
 	var targets []target
 	if len(c.args) == 0 {

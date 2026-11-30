@@ -32,22 +32,27 @@ func TestM4_4_ExternalHandoffWithProfileMatchingRepoOwner(t *testing.T) {
 	deny := filepath.Join(t.TempDir(), "denylist")
 	yaml := string(baseYAML) + fmt.Sprintf(`
 tenant:
-  denylist_file: '%s'
+  denylist_file: '%[1]s'
 profiles:
-  %s:
-    object_store: {endpoint: 'file://%s'}
-    forge: {kind: git, dir: '%s', repo: '%s/widget'}
+  %[2]s:
+    object_store: {endpoint: 'file://%[3]s'}
+    forge: {kind: git, dir: '%[4]s', repo: '%[5]s/widget'}
+    sandbox: {runner: local}
+    lane: good
+  sample-lab:
+    object_store: {endpoint: 'file://%[3]s-lab'}
+    forge: {kind: git, dir: '%[4]s', repo: 'example-labs/gadget'}
     sandbox: {runner: local}
     lane: good
 `, deny, profile, store, repo, profile)
-	saveConfig := func(name string) string {
+	saveConfig := func(name, contents string) string {
 		t.Helper()
 		home := t.TempDir()
 		path := filepath.Join(".config", "chimera", name)
-		writeFiles(t, home, map[string]string{path: yaml})
+		writeFiles(t, home, map[string]string{path: contents})
 		return filepath.Join(home, path)
 	}
-	cfg := saveConfig("chimera.yaml")
+	cfg := saveConfig("chimera.yaml", yaml)
 	writeFiles(t, filepath.Dir(deny), map[string]string{"denylist": "# empty\n"})
 	runLane := func(cfgPath, brief string, env map[string]string) result {
 		t.Helper()
@@ -56,7 +61,8 @@ profiles:
 	}
 
 	const brief = "Fix the greeting for independent review."
-	r := runLane(cfg, brief, env)
+	ownBrief := brief + " Review " + profile + "/widget."
+	r := runLane(cfg, ownBrief, env)
 	var handoff struct {
 		Schema  string `json:"schema"`
 		Capsule string `json:"capsule"`
@@ -64,7 +70,7 @@ profiles:
 		Command string `json:"settle_command"`
 	}
 	if r.code != ExitPending || json.Unmarshal([]byte(r.stdout), &handoff) != nil ||
-		handoff.Schema != "chimera.lane.handoff/v1" || handoff.Brief != brief {
+		handoff.Schema != "chimera.lane.handoff/v1" || handoff.Brief != ownBrief {
 		t.Fatalf("expected a pending handoff, got exit %d: %s", r.code, r.stderr)
 	}
 	addr, err := capsule.ParseAddress(handoff.Capsule)
@@ -78,30 +84,38 @@ profiles:
 		t.Fatal("settle command did not preserve the address and routing flags")
 	}
 
-	checkRefusal := func(got result, hidden, detail string) {
+	checkRefusal := func(t *testing.T, got result, hidden, detail string) {
 		t.Helper()
 		if got.code != ExitError || !strings.Contains(got.stderr, detail) ||
-			strings.Contains(got.stderr+got.stdout, hidden) || strings.Contains(got.stdout, "settle_command") {
+			strings.Contains(got.stderr+got.stdout, hidden) || strings.Contains(got.stdout, `"settle_command":`) {
 			t.Fatalf("expected a safe refusal (%s), got exit %d", detail, got.code)
 		}
 	}
 	t.Run("credential in config path", func(t *testing.T) {
 		token := "gh" + "p_" + strings.Repeat("a1", 20)
-		checkRefusal(runLane(saveConfig(token+".yaml"), brief, env), token, "secret gate refused the settle command")
+		checkRefusal(t, runLane(saveConfig(token+".yaml", yaml), brief, env), token, "secret gate refused the settle command")
 	})
 	t.Run("credential in brief", func(t *testing.T) {
 		token := "gh" + "p_" + strings.Repeat("b2", 20)
-		checkRefusal(runLane(cfg, brief+" "+token, env), token, "secret gate")
+		checkRefusal(t, runLane(cfg, brief+" "+token, env), token, "secret gate")
 	})
 	t.Run("tenant term in brief", func(t *testing.T) {
-		checkRefusal(runLane(cfg, brief+" "+profile, env), profile, secretscan.RuleTenantTerm)
+		checkRefusal(t, runLane(cfg, brief+" sample-lab", env), "sample-lab", "secret gate refused the brief")
+	})
+	t.Run("selector also belongs to an unselected profile", func(t *testing.T) {
+		shared := strings.Replace(yaml, "example-labs/gadget", profile+"/gadget", 1)
+		r := runLane(saveConfig("chimera.yaml", shared), brief, env)
+		checkRefusal(t, r, profile, "secret gate refused the settle command")
+		if !strings.Contains(r.stdout, secretscan.RuleTenantTerm) {
+			t.Fatal("handoff should report the foreign tenant term")
+		}
 	})
 	t.Run("configured secret equals profile", func(t *testing.T) {
-		checkRefusal(runLane(cfg, brief, map[string]string{"CHIMERA_FORGE_TOKEN": profile}), profile, "secret gate refused the settle command")
+		checkRefusal(t, runLane(cfg, brief, map[string]string{"CHIMERA_FORGE_TOKEN": profile}), profile, "secret gate refused the settle command")
 	})
 	t.Run("explicit denylist equals profile", func(t *testing.T) {
 		writeFiles(t, filepath.Dir(deny), map[string]string{"denylist": strings.ToUpper(profile) + "\n"})
-		checkRefusal(runLane(cfg, brief, env), profile, "secret gate refused the settle command")
+		checkRefusal(t, runLane(cfg, brief, env), profile, "secret gate refused the settle command")
 	})
 }
 

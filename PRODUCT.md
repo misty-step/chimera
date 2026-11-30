@@ -85,8 +85,8 @@ cas/sha256-<hex>/
   `If-None-Match: *`. (4) Every PUT is followed by a GET and SHA-256 comparison. A `412` is success only if the
   readback hash matches; a mismatch is a fatal integrity error.
 - **Secret gate.** Built-in rules (cloud access keys, forge tokens, chat tokens, PEM private keys, JWTs,
-  high-entropy values assigned to `key|secret|token|password` names) plus every value from the tenant block of
-  the loaded config, plus the optional tenant denylist. Findings report `member:line:col rule-id` and never the
+  high-entropy values assigned to `key|secret|token|password` names) plus configured secrets, the tenant
+  terms for the runtime, and the optional tenant denylist (§3). Findings report `member:line:col rule-id` and never the
   matched value. There is no silent redaction; redaction is an explicit, recorded step before packing. JSON is
   read as well as scanned: a string whose escapes hide it from the bytes (a secret holding `\`, `"`, or `&`) is
   scanned as decoded, in every transcript line and every JSON member.
@@ -156,11 +156,9 @@ context_policy ∈ { none, push, push+pull }
   builder runner. After a successful builder, Ring-0 check, and teardown, the run stores the builder Capsule
   tagged `verifier:pending_external` and exits 3 with a JSON handoff. It contains the base commit, post-image
   Git tree, verifier config, brief, Capsule address, and exact settle command, including an explicit
-  `--config` path and selected `--profile` when supplied. For the profile argument only, an exact match
-  to a tenant term is allowed: the validated selector may also be the repository owner. Built-in secret
-  rules, configured credentials and explicit denylist entries still apply to that argument. The Capsule
-  and brief receive no exception. `--apply` does not apply pending work. Bench matrices do not accept
-  external verifiers.
+  `--config` path and selected `--profile` when supplied. The command arguments, brief, and Capsule use
+  the same runtime secret gate (§3); the profile selector gets no separate exception. `--apply` does not
+  apply pending work. Bench matrices do not accept external verifiers.
 - The coordinator fetches the Capsule and reviews the diff applied at its exact base. It submits
   `chimera lane settle --capsule <address> --verdicts <file>` with a JSON report
   `{capsule, base_sha, verdicts:[{id, criterion, pass, evidence}]}`. Both bindings must match the verified
@@ -394,10 +392,16 @@ timing:
   classifier.
 - Local harnesses, verifiers, and classifiers do not inherit `CHIMERA_PROFILE_*` or `BOAT_API_KEY`.
   The Boat control-plane CLI uses only its configured credentials when a profile is selected.
-- Selecting a profile changes adapter credentials, not screening: ambient and configured profile secrets
-  remain gate terms, including with a file store and Git forge. Store buckets, store endpoint hosts, and
-  forge repository owners from unselected profiles are also included in the tenant-leak denylist.
-- Every tenant value in the loaded config is automatically part of the tenant-leak denylist.
+- The runtime gate excludes the selected profile as a source of forbidden profile names, forge
+  repository identifiers (`owner/name`), and derived forge owners. The names, repositories, and
+  derived owners of every other profile remain forbidden, even if a term is shared with the selected
+  profile. Lane configs, task briefs, and repository names are screened before provisioning. The same
+  gate screens handoffs and Capsules, including their artifacts.
+- Ambient and configured profile secrets remain gate terms, including with a file store and Git
+  forge. Store buckets and endpoint hosts (including those of the selected profile), other tenant
+  values in the loaded runtime config, the explicit denylist, and built-in rules still apply.
+- `chimera lint tenant-leak` audits all profile identities, including the selected profile if given.
+  With no selected profile, both runtime screening and audit include all configured profiles.
 
 ---
 
