@@ -30,7 +30,7 @@ verifier: {cross_family: true, model: beta-2, harness: good-agent}
 	http := call(t, "POST", srv.URL+"/v1/run", `{"flags":{"intent":"folio","lane-file":"lane.yaml"}}`, nil)
 	for _, body := range []string{got.stdout, http.body} {
 		var answer runResult
-		if err := json.Unmarshal([]byte(body), &answer); err != nil || !answer.Pass || answer.Lane.Reasoning != "deliberate" || len(answer.Lane.MCPs) != 1 || answer.Lane.Verifier.Model != "beta-2" {
+		if err := json.Unmarshal([]byte(body), &answer); err != nil || !answer.Pass || answer.Lane.Reasoning != "deliberate" || len(answer.Lane.MCPs) != 1 || answer.Lane.Verifier == nil || answer.Lane.Verifier.Model != "beta-2" {
 			t.Fatalf("unexpected run result: %s", body)
 		}
 	}
@@ -83,7 +83,7 @@ axes:
 		g := run(t, repo, env, "capsule", "get", cell.Lanes[0].Capsule, "--out", dir, "--config", cfg, "--json")
 		l, err := capsule.Load(dir)
 		if err != nil || g.code != 0 || l.Manifest.Lane.SystemPrompt != cell.Lane.SystemPrompt ||
-			l.Manifest.Lane.Reasoning != cell.Lane.Reasoning || strings.Join(l.Manifest.Lane.Skills, ",") != strings.Join(cell.Lane.Skills, ",") || l.Manifest.Lane.Sandbox.TTLSec != 45 {
+			l.Manifest.Lane.Reasoning != cell.Lane.Reasoning || strings.Join(l.Manifest.Lane.Skills, ",") != strings.Join(cell.Lane.Skills, ",") || l.Manifest.Lane.Sandbox == nil || l.Manifest.Lane.Sandbox.TTLSec != 45 {
 			t.Fatalf("capsule did not round-trip: %v", err)
 		}
 	}

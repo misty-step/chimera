@@ -105,21 +105,14 @@ func ConfigureRunner(r Runner, s *capsule.Sandbox) (Runner, error) {
 	return nil, fmt.Errorf("runner cannot provision the requested environment, credential references or network policy")
 }
 
-func laneTimeout(ctx context.Context, s *capsule.Sandbox) (context.Context, context.CancelFunc) {
-	if s != nil && s.TTLSec > 0 {
-		return context.WithTimeout(ctx, time.Duration(s.TTLSec)*time.Second)
-	}
-	return ctx, func() {}
-}
-
 var errRetryHarness = fmt.Errorf("harness reported quota or refusal")
 
-func prepareAgent(ctx context.Context, ws Workspace, spec Spec, lc capsule.LaneConfig, checkpoint, prefix string) (vars, []string, string, error) {
+func prepareAgent(ctx context.Context, ws Workspace, spec Spec, lc capsule.LaneConfig, checkpoint, prefix, runnerName string) (vars, []string, string, error) {
 	prompt := strings.TrimSpace(lc.Prompt + "\n\n" + spec.Brief)
 	v := vars{PromptFile: ws.OutDir() + "/" + prefix + "prompt.md", LaneFile: ws.OutDir() + "/" + prefix + "lane.json",
 		OutDir: ws.OutDir(), Workspace: ws.Dir(), Model: lc.Model, Effort: lc.Effort, Reasoning: lc.Effort,
 		Skill: lc.Skill, Prompt: lc.Prompt, SystemPrompt: lc.SystemPrompt, ContextPolicy: lc.ContextPolicy,
-		Intent: spec.Intent, Checkpoint: checkpoint, Brief: spec.Brief, Harness: lc.Harness, RunnerName: spec.Lane.Runner}
+		Intent: spec.Intent, Checkpoint: checkpoint, Brief: spec.Brief, Harness: lc.Harness, RunnerName: runnerName}
 	raw, err := capsule.Canonical(lc)
 	if err != nil {
 		return v, nil, "", err

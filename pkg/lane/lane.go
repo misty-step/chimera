@@ -420,8 +420,11 @@ func render(argv []string, v vars) ([]string, error) {
 // a harness that fails or times out still yields a Capsule, with a failing
 // verdict rather than a missing one.
 func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err error) {
-	ctx, cancel := laneTimeout(ctx, spec.Lane.Sandbox)
-	defer cancel()
+	if s := spec.Lane.Sandbox; s != nil && s.TTLSec > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(s.TTLSec)*time.Second)
+		defer cancel()
+	}
 	now := spec.Now
 	if now == nil {
 		now = time.Now
@@ -459,14 +462,13 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	rec := &recorder{checkpoint: checkpoint}
 	rec.add(Event{Event: "start", BaseSHA: spec.BaseSHA, Tree: tree})
 
-	v, env, prompt, err := prepareAgent(ctx, ws, spec, spec.Lane, checkpoint, "")
+	v, env, prompt, err := prepareAgent(ctx, ws, spec, spec.Lane, checkpoint, "", runner.Name())
 	if err != nil {
 		return nil, err
 	}
 	if !spec.VerifyOnly && prompt != "" {
 		rec.add(Event{Event: "prompt", Step: "lane", Body: bound(prompt)})
 	}
-	v.RunnerName = runner.Name()
 
 	// Lanes run with Ring-0 paths read-only. Their blob IDs are recorded now
 	// and compared after the verifier, independent of the diff.
@@ -549,14 +551,13 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	var vres ExecResult
 	if lc := spec.AgentVerifier; lc != nil {
 		spec.Brief = ""
-		v, env, prompt, err = prepareAgent(ctx, ws, spec, *lc, checkpoint, "verifier-")
+		v, env, prompt, err = prepareAgent(ctx, ws, spec, *lc, checkpoint, "verifier-", runner.Name())
 		if err != nil {
 			return nil, err
 		}
 		if prompt != "" {
 			rec.add(Event{Event: "prompt", Step: "verifier", Body: bound(prompt)})
 		}
-		v.RunnerName = runner.Name()
 	}
 	vargv, verr := render(spec.Verifier.Argv, v)
 	if verr != nil || len(vargv) == 0 {
