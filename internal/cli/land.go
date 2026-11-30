@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"chimera/pkg/capsule"
 	"chimera/pkg/config"
 	"chimera/pkg/forge"
 	"chimera/pkg/gitx"
@@ -277,7 +278,12 @@ func runLandRun(c *ctx) error {
 	globs := normGlobs(cfg.Ring0.Paths)
 	tr.Ring0 = func(p string) bool { return p == LockPath || matchAny(globs, p) }
 	tr.Approved = ownerSigned(root, cfg.Tenant.OwnerEmails, tr.Ring0)
-	tr.Verify = land.LaneVerifier{RepoDir: root, Repo: repo, Target: target, Verifier: verifier, Runner: cfg.Land.Runner, Deps: deps, Epoch: tr.Epoch}.Verify
+	var sandbox *capsule.Sandbox
+	if cfg.Active != nil {
+		sandbox = cfg.Active.Sandbox
+		cfg.Land.Runner = sandbox.Runner
+	}
+	tr.Verify = land.LaneVerifier{Sandbox: sandbox, RepoDir: root, Repo: repo, Target: target, Verifier: verifier, Runner: cfg.Land.Runner, Deps: deps, Epoch: tr.Epoch}.Verify
 
 	sum, runErr := tr.Run(c, c.flags["once"] == "true")
 	c.clearProgress()

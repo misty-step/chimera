@@ -2,11 +2,17 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"chimera/pkg/capsule"
+	"chimera/pkg/config"
 )
 
 func TestM4_1_DeclarativeLane(t *testing.T) {
@@ -86,5 +92,73 @@ axes:
 			l.Manifest.Lane.Reasoning != cell.Lane.Reasoning || strings.Join(l.Manifest.Lane.Skills, ",") != strings.Join(cell.Lane.Skills, ",") || l.Manifest.Lane.Sandbox == nil || l.Manifest.Lane.Sandbox.TTLSec != 45 {
 			t.Fatalf("capsule did not round-trip: %v", err)
 		}
+	}
+}
+
+func TestM4_2_ProfileFallbackAndIsolation(t *testing.T) {
+	repo, cfg, env := laneFixture(t)
+	base, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []int{75, 77} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			env := maps.Clone(env)
+			a, b := t.TempDir(), t.TempDir()
+			cfg := writeConfig(t, strings.Replace(string(base), "echo read {{.PromptFile}} and changed nothing", fmt.Sprintf("echo dirty > leaked && exit %d", status), 1)+fmt.Sprintf(`
+runners: {boat: {}}
+profiles:
+  acme-a: {object_store: {endpoint: 'file://%s'}, forge: {kind: git, dir: '%s'}, sandbox: {environment: acme-a, creds: [notes]}, lane: remote}
+  acme-b: {object_store: {endpoint: 'file://%s'}, forge: {kind: git, dir: '%s'}, sandbox: {runner: local}, lane: bad, fallbacks: [{harness: good-agent, model: winner}]}
+  acme-incomplete: {lane: good}
+`, a, a, b, repo))
+			invoke := func(profile string, args ...string) result {
+				return run(t, repo, env, append([]string{"--profile", profile, "--config", cfg, "--json"}, args...)...)
+			}
+			r := invoke("acme-b", "run", "--intent", "folio")
+			var got runResult
+			if json.Unmarshal([]byte(r.stdout), &got) != nil || r.code != 0 || !got.Pass || got.Lane.Model != "winner" {
+				t.Fatalf("fallback failed: %+v", r)
+			}
+			out := filepath.Join(t.TempDir(), "get")
+			get := invoke("acme-b", "capsule", "get", got.Capsule, "--out", out)
+			c, err := capsule.Load(out)
+			if get.code != 0 || err != nil || c.Manifest.Lane.Model != "winner" || c.Manifest.Lane.Harness != "good-agent" {
+				t.Fatalf("winning lane was not sealed: %+v %v", get, err)
+			}
+			diff, _ := os.ReadFile(filepath.Join(out, capsule.MemberDiff))
+			if strings.Contains(string(diff), "leaked") {
+				t.Fatal("fallback inherited the failed checkout")
+			}
+			env["CHIMERA_STORE_ENDPOINT"] = "file://" + b
+			env["CHIMERA_FORGE_DIR"] = repo
+			env["BOAT_API_KEY"] = "ambient-placeholder"
+			if invoke("acme-a", "version").code != 2 {
+				t.Fatal("profile borrowed ambient Boat credentials")
+			}
+			env["CHIMERA_PROFILE_ACME_A_BOAT_API_KEY"] = "scoped-placeholder"
+			aCfg, err := config.Load(config.Options{File: cfg, Profile: "acme-a"}, func(k string) string { return env[k] })
+			if err != nil || aCfg.Active.Sandbox.Environment != "acme-a" || strings.Join(aCfg.Active.Sandbox.Creds, ",") != "notes" ||
+				!slices.Contains(aCfg.BoatEnv, "BOAT_API_KEY=scoped-placeholder") {
+				t.Fatal("profile environment or credential binding failed")
+			}
+			if invoke("acme-a", "capsule", "verify", got.Capsule).code == 0 ||
+				invoke("acme-a", "land", "status", "--target", "main", "--repo", "example").code == 0 ||
+				invoke("acme-b", "land", "status", "--target", "main", "--repo", "example").code != 0 {
+				t.Fatal("profile store or forge isolation failed")
+			}
+			srv := testServer(t, repo, cfg, env, nil)
+			if r := call(t, "POST", srv.URL+"/v1/capsule/verify", `{"profile":"acme-b","args":["`+got.Capsule+`"]}`, nil); r.status != 200 {
+				t.Fatalf("HTTP profile: %+v", r)
+			}
+			for _, name := range []string{"unknown", "acme-incomplete", ""} {
+				if invoke(name, "version").code != 2 {
+					t.Fatal("invalid profile accepted")
+				}
+			}
+			if r := invoke("acme-b", "run", "--intent", "folio", "--lane-json", `{"harness":"good-agent","sandbox":{"environment":"acme-a"}}`); r.code != 2 {
+				t.Fatalf("cross-profile sandbox accepted: %+v", r)
+			}
+		})
 	}
 }

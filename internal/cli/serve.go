@@ -54,8 +54,9 @@ type apiServer struct {
 
 // apiRequest is the body of a POST: the command's positionals and flags.
 type apiRequest struct {
-	Args  []string                   `json:"args"`
-	Flags map[string]json.RawMessage `json:"flags"`
+	Profile json.RawMessage            `json:"profile"`
+	Args    []string                   `json:"args"`
+	Flags   map[string]json.RawMessage `json:"flags"`
 }
 
 // encode renders an object exactly as a command's --json does: one line, no
@@ -289,6 +290,13 @@ func (s *apiServer) argv(cmd *command, req apiRequest) ([]string, error) {
 	if s.config != "" {
 		out = append(out, "--config="+s.config)
 	}
+	if req.Profile != nil {
+		var profile string
+		if _, dup := req.Flags["profile"]; dup || json.Unmarshal(req.Profile, &profile) != nil || profile == "" {
+			return nil, fmt.Errorf("profile must be one nonempty string")
+		}
+		out = append(out, "--profile="+profile)
+	}
 	names := make([]string, 0, len(req.Flags))
 	for name := range req.Flags {
 		names = append(names, name)
@@ -328,7 +336,11 @@ func decode(w http.ResponseWriter, r *http.Request) (apiRequest, error) {
 			if len(values) == 1 {
 				raw, _ = json.Marshal(values[0])
 			}
-			req.Flags[name] = raw
+			if name == "profile" {
+				req.Profile = raw
+			} else {
+				req.Flags[name] = raw
+			}
 		}
 		req.Args = r.URL.Query()["arg"]
 		return req, nil
@@ -351,7 +363,7 @@ func decode(w http.ResponseWriter, r *http.Request) (apiRequest, error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		return req, fmt.Errorf(`body must be {"args":[…],"flags":{…}}`)
+		return req, fmt.Errorf(`body must be {"args":[…],"flags":{…},"profile":"…"}`)
 	}
 	if req.Flags == nil {
 		req.Flags = map[string]json.RawMessage{}
@@ -477,7 +489,7 @@ func init() {
 	commands = append(commands, &command{
 		Path: []string{"serve"}, Summary: "serve every command over HTTP: POST /v1/<noun>/<verb>", Local: true,
 		Detail: []string{
-			"Each command is an endpoint. POST {\"args\":[…],\"flags\":{…}} runs it with",
+			"Each command is an endpoint. POST {\"args\":[…],\"flags\":{…},\"profile\":\"…\"} runs it with",
 			"--json and answers its object; a command that writes nothing also answers",
 			"GET, flags as query parameters and positionals as arg=. The exit code is",
 			"the status — 0→200, 1→422, 2→400, 3→202 — and the X-Chimera-Exit header.",

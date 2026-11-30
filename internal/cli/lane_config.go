@@ -3,7 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"os"
-	"reflect"
+	"slices"
 
 	"chimera/pkg/capsule"
 	"chimera/pkg/config"
@@ -18,6 +18,9 @@ func (c *ctx) loadLane(cfg *config.Config) (lc capsule.LaneConfig, name string, 
 			n++
 		}
 	}
+	if n == 0 && cfg.Active != nil {
+		n, name = 1, cfg.Active.Lane
+	}
 	switch {
 	case n != 1:
 		err = usageErr("lane", "specify exactly one of --lane, --lane-file or --lane-json", "nothing ran")
@@ -25,6 +28,8 @@ func (c *ctx) loadLane(cfg *config.Config) (lc capsule.LaneConfig, name string, 
 		var ok bool
 		if lc, ok = cfg.Lanes[name]; !ok {
 			err = usageErr("lane", "named lane not configured", "nothing ran")
+		} else if cfg.Active != nil && name == cfg.Active.Lane && cfg.Active.Fallbacks != nil {
+			lc.Fallbacks = cfg.Active.Fallbacks
 		}
 	default:
 		raw := []byte(inline)
@@ -43,7 +48,25 @@ func (c *ctx) loadLane(cfg *config.Config) (lc capsule.LaneConfig, name string, 
 	return
 }
 
+func sameSandbox(a, b *capsule.Sandbox) bool {
+	if b == nil {
+		return false
+	}
+	return (a.Runner == "" || a.Runner == b.Runner || b.Runner == "") && a.Environment == b.Environment &&
+		a.NetworkPolicy == b.NetworkPolicy && a.TTLSec == b.TTLSec && slices.Equal(a.Creds, b.Creds)
+}
+
 func (c *ctx) resolveCell(cfg *config.Config, f lane.Fixture, lc capsule.LaneConfig, deps lane.Deps) (cell lane.Cell, err error) {
+	if cfg.Active != nil {
+		bound := cfg.Active.Sandbox
+		if (lc.Runner != "" && lc.Runner != bound.Runner) || (lc.Sandbox != nil && !sameSandbox(lc.Sandbox, bound)) {
+			return cell, usageErr("sandbox", "lane cannot override profile sandbox bindings", "nothing ran")
+		}
+		lc.Sandbox = bound
+	}
+	if lc.Verifier != nil && len(f.Verifier.Argv) != 0 {
+		return cell, usageErr("verifier", "fixture verifier conflicts with lane verifier", "nothing ran")
+	}
 	raw, err := capsule.Canonical(lc)
 	if err != nil {
 		return cell, usageErr("lane", "cannot encode lane config", "nothing ran")
@@ -76,8 +99,12 @@ func (c *ctx) resolveCell(cfg *config.Config, f lane.Fixture, lc capsule.LaneCon
 		case v.Command != "":
 			cell.Fixture.Verifier = lane.Command{Argv: []string{"sh", "-c", v.Command}}
 		default:
-			vl := lane.Defaults(v.LaneConfig)
-			if vl.Verifier != nil || len(vl.Fallbacks) > 0 || (v.Runner != "" && vl.Runner != lc.Runner) || (vl.Sandbox != nil && !reflect.DeepEqual(vl.Sandbox, lc.Sandbox)) {
+			vl := v.LaneConfig
+			if vl.Runner == "" {
+				vl.Runner = lc.Runner
+			}
+			vl = lane.Defaults(vl)
+			if vl.Verifier != nil || len(vl.Fallbacks) > 0 || vl.Runner != lc.Runner || (vl.Sandbox != nil && !sameSandbox(vl.Sandbox, lc.Sandbox)) {
 				return cell, usageErr("verifier", "agent verifier must share the builder sandbox and be terminal", "nothing ran")
 			}
 			cmd, err := harnessCommand(cfg, vl.Harness)
@@ -85,6 +112,9 @@ func (c *ctx) resolveCell(cfg *config.Config, f lane.Fixture, lc capsule.LaneCon
 				return cell, err
 			}
 			cell.Fixture.Verifier = cmd
+			vl.Sandbox = lc.Sandbox
+			lc.Verifier = &capsule.VerifierConfig{LaneConfig: vl}
+			cell.Lane = lc
 			cell.AgentVerifier = &vl
 		}
 	}

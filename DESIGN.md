@@ -96,7 +96,9 @@ POST /v1/inlet/nit          the Inlet (PRODUCT.md §2.6), when the inlet block i
 - **The body is the command line.** `args` are the positionals; `flags` maps a flag's long name to a boolean
   (a switch), a string or number (a value), or an array (a repeatable flag). `-K` is `"k"`. `--json` is always
   on. `--config` and `--help` are not a caller's to set: the config is the server's, the help is `GET /v1`.
-  Positionals are passed after `--`, so none can be read as a flag.
+  Positionals are passed after `--`, so none can be read as a flag. Select a runtime with top-level
+  `"profile":"acme-a"` on POST or `?profile=acme-a` on GET command routes. The separately authenticated Inlet
+  and the `serve` process itself are not profile-selectable.
 - **The answer is the command's `--json`**, byte for byte. Errors are `chimera.error/v1`.
 - **Every route is in `GET /v1`.** Each row's `http` is its route and methods; `inlet nit` carries the Inlet's,
   `POST /v1/inlet/nit`, with `"body":"chimera.nit/v1"` because that endpoint takes the element's payload, not

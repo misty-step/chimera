@@ -120,16 +120,31 @@ context_policy ∈ { none, push, push+pull }
   `cross_family: true` the nested spec must have a different model family. Set `model_family` explicitly
   or use a model identifier whose first segment (before `-`, `/`, `:`, `.`, or `_`) names its family.
 - Harnesses read the canonical spec from `CHIMERA_LANE_FILE` (also `{{.LaneFile}}`). Harness adapters
-  apply the system prompt, skills, MCPs and tools; Chimera does not install them. MCP `env_refs` maps
-  an environment variable name to a credential reference.
+  receive `{{.SystemPromptFile}}` (`system.md`), `{{.SystemPrompt}}` (text), `{{.SkillsDir}}`
+  (containing a JSON list of skill references in `manifest.json`), `{{.MCPConfigFile}}` (a JSON list of MCP
+  definitions, using only `env_refs` for credentials), and `{{.Tools}}` (a list). The adapter resolves and
+  applies these references; Chimera does not install tools or skills.
 - Named sandbox environments provide credentials; the spec identifies references, not a selective grant
-  within an environment. Local worktrees cannot enforce those bindings or restrict the network. A
+  within an environment. Choose an environment configured with only the intended credentials. Without one,
+  Boat uses `--no-env`, not the account's default environment. Boat uses a 3600-second TTL unless specified,
+  takes no snapshots, and issues `delete --yes` for the returned sandbox ID even on cancellation. Local worktrees cannot enforce those bindings or restrict the network. A
   nested agent verifier is terminal and shares the builder's sandbox so it can judge the resulting tree.
 - Fallbacks replace top-level fields in order, each on a fresh checkout. A harness signals retry on
   quota (exit 75) or refusal (exit 77); the Capsule records the effective attempt.
 - `chimera bench --matrix <file>` freezes fixtures `(repo, base_sha, task_brief, verifier)` and fans out `K`
   identical-start lanes over the cross product of any LaneConfig axes. Every lane is a tagged Capsule
-  (`bench:<id>`, `cell:<hash>`, `k:<n>`).
+  (`bench:<id>`, `cell:<hash>`, `k:<n>`). Supply a verifier on the lane or fixture, not both.
+- **[M4-2] Runtime profiles.** `profiles.<name>` binds `object_store`, `forge`, `sandbox`, and a named
+  default `lane`. Optional `fallbacks` replaces that lane's retry waterfall; optional `land` owns its
+  landing defaults. Profile names are lowercase alphanumeric segments joined by hyphens. Select with
+  `--profile <name>`; unknown or incomplete selections exit 2. Profiles replace endpoint, credential and
+  sandbox bindings, not merge with ambient defaults. This also applies to every fallback. Ledger files are
+  namespaced by profile. Harness and verifier definitions remain shared operator configuration.
+- For `acme-a`, credentials come only from `CHIMERA_PROFILE_ACME_A_` plus `S3_ACCESS_KEY_ID`,
+  `S3_SECRET_ACCESS_KEY`, optional `S3_SESSION_TOKEN`, `FORGE_TOKEN`, or `BOAT_API_KEY` as required by the
+  adapter. Boat runs with its own CLI home; optional scoped `BOAT_API_URL` and `BOAT_ORG` select its endpoint
+  and wallet. Configure distinct backing stores, forges and Boat environments for independent tenants.
+  Profile selection routes trusted automation; it is not an authorization boundary for untrusted callers.
 - **Experiment Corpus.** The set of all Capsules is the corpus. It is append-only and populated by ordinary work
   and controlled experiments alike; there is no separate eval store.
 - **Cost** is computed from harness-reported token usage and the price table in config. If usage is not

@@ -37,7 +37,12 @@ func (c *ctx) gate(cfg *config.Config) (*secretscan.Scanner, error) {
 }
 
 // ledgerPath resolves ledger.path, defaulting to the XDG state directory.
-func (c *ctx) ledgerPath(cfg *config.Config) (string, error) {
+func (c *ctx) ledgerPath(cfg *config.Config) (path string, err error) {
+	defer func() {
+		if cfg.Active != nil && err == nil {
+			path += "." + c.flags["profile"]
+		}
+	}()
 	if cfg.Ledger.Path != "" {
 		return c.abs(cfg.Ledger.Path), nil
 	}

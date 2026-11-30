@@ -29,6 +29,11 @@ const FileName = "chimera.yaml"
 
 // Config mirrors chimera.example.yaml. Unknown keys are a load error.
 type Config struct {
+	Profiles       map[string]Profile `yaml:"profiles"`
+	Active         *Profile           `yaml:"-"`
+	BoatEnv        []string           `yaml:"-"`
+	profileSecrets []string
+
 	Tenant    Tenant                    `yaml:"tenant"`
 	Store     Store                     `yaml:"store"`
 	Ledger    Ledger                    `yaml:"ledger"`
@@ -169,8 +174,9 @@ type Env func(key string) string
 // Options are flag-level overrides; they win over env and file.
 type Options struct {
 	// File is an explicit config path (--config). If set it must exist.
-	File string
-	Dir  string // directory used to discover ./chimera.yaml; defaults to "."
+	File    string
+	Profile string
+	Dir     string // directory used to discover ./chimera.yaml; defaults to "."
 }
 
 // LoadError is an invalid-config error (exit code 2 at the CLI).
@@ -213,6 +219,9 @@ func Load(opts Options, env Env) (*Config, error) {
 		cfg.Path = path
 	}
 	applyEnv(cfg, env)
+	if err := cfg.selectProfile(opts.Profile, env); err != nil {
+		return nil, err
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
@@ -524,6 +533,7 @@ func (c *Config) TenantTerms() []secretscan.Term {
 	for _, k := range SecretEnv {
 		add(secretscan.RuleConfiguredSecret, c.Secrets[k])
 	}
+	add(secretscan.RuleConfiguredSecret, c.profileSecrets...)
 	return out
 }
 

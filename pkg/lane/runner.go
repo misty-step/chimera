@@ -292,7 +292,7 @@ func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (_ Workspa
 	if s.NetworkPolicy == "" {
 		s.NetworkPolicy = "environment"
 	}
-	args := []string{"new", "--json", "--ttl", strconv.Itoa(s.TTLSec), "--network", s.NetworkPolicy}
+	args := []string{"new", "--json", "--no-snapshots", "--ttl", strconv.Itoa(s.TTLSec), "--network", s.NetworkPolicy}
 	if s.Environment == "" {
 		args = append(args, "--no-env")
 	} else {

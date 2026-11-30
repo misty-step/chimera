@@ -86,12 +86,13 @@ type command struct {
 func (c *command) name() string { return strings.Join(c.Path, " ") }
 
 var (
-	flagJSON   = flagSpec{Long: "json", Help: "emit one JSON object on stdout (JSON lines for a stream)"}
-	flagConfig = flagSpec{Long: "config", Arg: "path", Help: "config file (default ./chimera.yaml, then $XDG_CONFIG_HOME/chimera/chimera.yaml)"}
-	flagQuiet  = flagSpec{Long: "quiet", Short: 'q', Help: "suppress everything but data and errors"}
-	flagHelp   = flagSpec{Long: "help", Short: 'h', Help: "show help"}
-	flagStrict = flagSpec{Long: "strict", Help: "fail closed on unreadable entries and truncated scans"}
-	globals    = []flagSpec{flagConfig, flagQuiet, flagHelp}
+	flagJSON    = flagSpec{Long: "json", Help: "emit one JSON object on stdout (JSON lines for a stream)"}
+	flagConfig  = flagSpec{Long: "config", Arg: "path", Help: "config file (default ./chimera.yaml, then $XDG_CONFIG_HOME/chimera/chimera.yaml)"}
+	flagQuiet   = flagSpec{Long: "quiet", Short: 'q', Help: "suppress everything but data and errors"}
+	flagHelp    = flagSpec{Long: "help", Short: 'h', Help: "show help"}
+	flagStrict  = flagSpec{Long: "strict", Help: "fail closed on unreadable entries and truncated scans"}
+	flagProfile = flagSpec{Long: "profile", Arg: "name", Help: "select runtime profile (HTTP POST: top-level profile)"}
+	globals     = []flagSpec{flagConfig, flagProfile, flagQuiet, flagHelp}
 )
 
 // commands is the single table that defines every command and its --help.
@@ -407,6 +408,7 @@ var commands = []*command{
 type ctx struct {
 	context.Context
 	cmd    *command
+	cfg    *config.Config
 	inv    Invocation
 	args   []string
 	flags  map[string]string // long name → value ("true" for booleans)
@@ -500,6 +502,14 @@ func Run(parent context.Context, inv Invocation) int {
 		io.WriteString(inv.Stdout, helpCommand(cmd))
 		return ExitOK
 	}
+	if name, selected := c.flags["profile"]; selected {
+		if name == "" || cmd.name() == "serve" || cmd.name() == "inlet nit" {
+			return c.fail(cmd.name(), usageErr("--profile", "requires a name and a command other than serve or inlet nit", "nothing was attempted"))
+		}
+		if _, err := c.loadConfig(); err != nil {
+			return c.fail(cmd.name(), err)
+		}
+	}
 	if err := cmd.Run(c); err != nil {
 		return c.fail(cmd.name(), err)
 	}
@@ -526,11 +536,11 @@ func splitLeading(args []string) (pre, rest []string, err error) {
 			break
 		}
 		switch {
-		case a == "--json", a == "--help", a == "-h", a == "--quiet", a == "-q", strings.HasPrefix(a, "--config="):
+		case a == "--json", a == "--help", a == "-h", a == "--quiet", a == "-q", strings.HasPrefix(a, "--config="), strings.HasPrefix(a, "--profile="):
 			pre = append(pre, a)
-		case a == "--config":
+		case a == "--config", a == "--profile":
 			if i+1 >= len(args) {
-				return nil, nil, usageErr("--config", "missing value <path>", "run 'chimera --help'")
+				return nil, nil, usageErr(a, "missing value", "run 'chimera --help'")
 			}
 			pre = append(pre, a, args[i+1])
 			i++
@@ -674,11 +684,14 @@ func (c *ctx) parse(args []string) error {
 
 // loadConfig applies flag > env > file precedence. Load failures are usage errors.
 func (c *ctx) loadConfig() (*config.Config, error) {
+	if c.cfg != nil {
+		return c.cfg, nil
+	}
 	file := c.flags["config"]
 	if file != "" && !isAbs(file) {
 		file = join(c.inv.Dir, file)
 	}
-	cfg, err := config.Load(config.Options{File: file, Dir: c.inv.Dir}, c.inv.Env)
+	cfg, err := config.Load(config.Options{File: file, Dir: c.inv.Dir, Profile: c.flags["profile"]}, c.inv.Env)
 	if err != nil {
 		var le *config.LoadError
 		if errors.As(err, &le) {
@@ -686,6 +699,7 @@ func (c *ctx) loadConfig() (*config.Config, error) {
 		}
 		return nil, usageErr("config", err.Error(), "nothing was attempted")
 	}
+	c.cfg = cfg
 	return cfg, nil
 }
 

@@ -62,7 +62,7 @@ func (c *ctx) laneDeps(cfg *config.Config, store objstore.Store, root, repo stri
 					return nil, fmt.Errorf("runner boat is not configured (runners.boat)")
 				}
 				cmd, _ := rc["command"].(string)
-				return lane.Boat{Command: cmd}, nil
+				return lane.Boat{Command: cmd, Env: cfg.BoatEnv}, nil
 			}
 			return nil, fmt.Errorf("unknown runner %q", name)
 		},
