@@ -111,8 +111,31 @@ func prepareAgent(ctx context.Context, ws Workspace, spec Spec, lc capsule.LaneC
 	prompt := strings.TrimSpace(lc.Prompt + "\n\n" + spec.Brief)
 	v := vars{PromptFile: ws.OutDir() + "/" + prefix + "prompt.md", LaneFile: ws.OutDir() + "/" + prefix + "lane.json",
 		OutDir: ws.OutDir(), Workspace: ws.Dir(), Model: lc.Model, Effort: lc.Effort, Reasoning: lc.Effort,
-		Skill: lc.Skill, Prompt: lc.Prompt, SystemPrompt: lc.SystemPrompt, ContextPolicy: lc.ContextPolicy,
+		Tools: lc.Tools, Skill: lc.Skill, Prompt: lc.Prompt, SystemPrompt: lc.SystemPrompt, ContextPolicy: lc.ContextPolicy,
 		Intent: spec.Intent, Checkpoint: checkpoint, Brief: spec.Brief, Harness: lc.Harness, RunnerName: runnerName}
+	v.SystemPromptFile = ws.OutDir() + "/" + prefix + "system.md"
+	v.MCPConfigFile = ws.OutDir() + "/" + prefix + "mcp.json"
+	v.SkillsDir = ws.OutDir() + "/" + prefix + "skills"
+	mcps, err := capsule.Canonical(append([]capsule.MCP{}, lc.MCPs...))
+	if err != nil {
+		return v, nil, "", err
+	}
+	skills, err := capsule.Canonical(append([]string{}, lc.Skills...))
+	if err != nil {
+		return v, nil, "", err
+	}
+	for _, f := range []struct {
+		name string
+		data []byte
+	}{
+		{prefix + "system.md", []byte(lc.SystemPrompt)},
+		{prefix + "mcp.json", mcps},
+		{prefix + "skills/manifest.json", skills},
+	} {
+		if err := ws.Put(ctx, f.name, f.data); err != nil {
+			return v, nil, "", err
+		}
+	}
 	raw, err := capsule.Canonical(lc)
 	if err != nil {
 		return v, nil, "", err
