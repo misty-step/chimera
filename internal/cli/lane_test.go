@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -77,7 +78,7 @@ func TestM1_4_RunProducesCapsuleWithoutTouchingGit(t *testing.T) {
 		res.Trailers["Chimera-Intent"] != intent || res.Trailers["Chimera-Capsule"] != res.Capsule || !capsule.ValidCheckpoint(res.Checkpoint) {
 		t.Fatalf("%+v", res)
 	}
-	if res.Lane != (capsule.LaneConfig{Model: "example-model", Harness: "good-agent", Effort: "high", ContextPolicy: "push", Runner: "local"}) {
+	if !reflect.DeepEqual(res.Lane, capsule.LaneConfig{Model: "example-model", Harness: "good-agent", Effort: "high", ContextPolicy: "push", Runner: "local"}) {
 		t.Fatalf("lane: %+v", res.Lane)
 	}
 	// 2M input at $1 + 0.25M output at $4 = $3.00, from reported usage only.
@@ -308,7 +309,7 @@ func TestM1_4_RunEqualsBenchK1ThroughTheCLI(t *testing.T) {
 	if err1 != nil || err2 != nil {
 		t.Fatal(err1, err2)
 	}
-	if fromRun.Manifest.Lane != fromBench.Manifest.Lane || fromRun.Manifest.Intent != fromBench.Manifest.Intent || fromRun.Manifest.BaseSHA != fromBench.Manifest.BaseSHA ||
+	if !reflect.DeepEqual(fromRun.Manifest.Lane, fromBench.Manifest.Lane) || fromRun.Manifest.Intent != fromBench.Manifest.Intent || fromRun.Manifest.BaseSHA != fromBench.Manifest.BaseSHA ||
 		fromRun.Manifest.Tag("cell") != fromBench.Manifest.Tag("cell") || fromRun.Manifest.Tag("k") != "1" || fromBench.Manifest.Tag("k") != "1" {
 		t.Fatalf("manifests differ:\n%+v\n%+v", fromRun.Manifest, fromBench.Manifest)
 	}

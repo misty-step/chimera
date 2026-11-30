@@ -436,7 +436,7 @@ func TestM1_1_CommandTableFollowsGrammar(t *testing.T) {
 	// DESIGN.md §1.1. trail is both: a verb on a range, and the noun whose
 	// verbs search and show the traces behind it.
 	nouns := map[string]bool{"capsule": true, "ledger": true, "lane": true, "land": true, "lint": true, "ring0": true, "trail": true, "inlet": true}
-	verbs := map[string]bool{"run": true, "bench": true, "why": true, "preflight": true, "trail": true, "version": true, "serve": true}
+	verbs := map[string]bool{"lane": true, "run": true, "bench": true, "why": true, "preflight": true, "trail": true, "version": true, "serve": true}
 	for _, c := range commands {
 		switch len(c.Path) {
 		case 1:

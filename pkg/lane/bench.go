@@ -4,9 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"chimera/pkg/capsule"
+	"chimera/pkg/secretscan"
 )
 
 // Fixture is one frozen starting point: (repo, base_sha, task_brief, verifier).
@@ -53,8 +58,16 @@ type Cell struct {
 	Lane    capsule.LaneConfig
 	Harness Command
 	Price   *Price
+
+	Runner        Runner
+	AgentVerifier *capsule.LaneConfig
+	Alternates    []Cell
 	// VerifyOnly runs the verifier alone on the fixture's tree (no harness).
 	VerifyOnly bool
+}
+
+func (c Cell) wantsScent() bool {
+	return strings.HasPrefix(c.Lane.ContextPolicy, "push") || (c.AgentVerifier != nil && strings.HasPrefix(c.AgentVerifier.ContextPolicy, "push"))
 }
 
 // Hash identifies the cell: 12 hex characters over its Intent and LaneConfig.
@@ -74,10 +87,11 @@ type Plan struct {
 
 // Matrix is the bench file (--matrix).
 type Matrix struct {
-	ID       string          `yaml:"id"`
-	K        int             `yaml:"k"`
-	Fixtures []MatrixFixture `yaml:"fixtures"`
-	Axes     Axes            `yaml:"axes"`
+	ID       string               `yaml:"id"`
+	K        int                  `yaml:"k"`
+	Fixtures []MatrixFixture      `yaml:"fixtures"`
+	Axes     map[string][]any     `yaml:"axes"`
+	Configs  []capsule.LaneConfig `yaml:"-"`
 }
 
 // MatrixFixture is a fixture as written in the bench file.
@@ -107,74 +121,91 @@ func (v *MatrixVerifier) UnmarshalYAML(n *yaml.Node) error {
 	return n.Decode((*plain)(v))
 }
 
-// Axes are the LaneConfig axes whose cross product forms the cells.
-type Axes struct {
-	Model         []string `yaml:"model"`
-	Harness       []string `yaml:"harness"`
-	Skill         []string `yaml:"skill"`
-	Prompt        []string `yaml:"prompt"`
-	Effort        []string `yaml:"effort"`
-	ContextPolicy []string `yaml:"context_policy"`
-	Runner        []string `yaml:"runner"`
-}
-
 // ParseMatrix decodes a bench file strictly.
 func ParseMatrix(data []byte) (*Matrix, error) {
 	var m Matrix
 	dec := yaml.NewDecoder(strings.NewReader(string(data)))
 	dec.KnownFields(true)
 	if err := dec.Decode(&m); err != nil {
-		return nil, fmt.Errorf("invalid matrix: %s", strings.TrimPrefix(err.Error(), "yaml: "))
+		return nil, fmt.Errorf("invalid matrix: malformed or unknown fields")
 	}
-	if len(m.Fixtures) == 0 {
+	if dec.Decode(new(any)) != io.EOF || len(m.Fixtures) == 0 {
 		return nil, fmt.Errorf("invalid matrix: no fixtures")
 	}
-	if len(m.Axes.Harness) == 0 {
+	if len(m.Axes["harness"]) == 0 {
 		return nil, fmt.Errorf("invalid matrix: axes.harness is empty")
 	}
 	if m.ID == "" {
 		sum := sha256.Sum256(data)
 		m.ID = hex.EncodeToString(sum[:6])
 	}
-	for _, p := range m.Axes.ContextPolicy {
-		if p != "none" && p != "push" && p != "push+pull" {
-			return nil, fmt.Errorf("invalid matrix: context_policy %q", p)
-		}
-	}
-	return &m, nil
+	var err error
+	m.Configs, err = expandAxes(m.Axes)
+	return &m, err
 }
 
-// LaneConfigs returns the cross product of the axes in a fixed order: model,
-// harness, skill, prompt, effort, context_policy, runner; values in file order.
-func (a Axes) LaneConfigs() []capsule.LaneConfig {
-	or := func(vs []string, def string) []string {
-		if len(vs) == 0 {
-			return []string{def}
+// Preserve the v1 axis order, then visit additional paths lexically.
+func expandAxes(axes map[string][]any) ([]capsule.LaneConfig, error) {
+	order := []string{"model", "harness", "skill", "prompt", "effort", "context_policy", "runner"}
+	var extra []string
+	for key := range axes {
+		if !slices.Contains(order, key) {
+			extra = append(extra, key)
 		}
-		return vs
-	}
-	var out []capsule.LaneConfig
-	for _, model := range or(a.Model, "") {
-		for _, harness := range or(a.Harness, "") {
-			for _, skill := range or(a.Skill, "") {
-				for _, prompt := range or(a.Prompt, "") {
-					for _, effort := range or(a.Effort, "") {
-						for _, policy := range or(a.ContextPolicy, "none") {
-							for _, runner := range or(a.Runner, "local") {
-								out = append(out, capsule.LaneConfig{Model: model, Harness: harness, Skill: skill, Prompt: prompt,
-									Effort: effort, ContextPolicy: policy, Runner: runner})
-							}
-						}
-					}
-				}
+		for parent := range axes {
+			if strings.HasPrefix(key, parent+".") {
+				return nil, fmt.Errorf("matrix axes overlap")
 			}
 		}
 	}
-	return out
+	sort.Strings(extra)
+	tree := map[string]any{}
+	configs := []capsule.LaneConfig{}
+	var expand func(int) error
+	keys := append(order, extra...)
+	expand = func(i int) error {
+		if i == len(keys) {
+			var lc capsule.LaneConfig
+			raw, err := json.Marshal(tree)
+			if err != nil || capsule.DecodeLane(raw, true, &lc) != nil || !validPolicy(lc.ContextPolicy) {
+				return fmt.Errorf("invalid matrix: unknown axis or invalid value")
+			}
+			if len(configs) >= 10000 {
+				return fmt.Errorf("matrix exceeds 10000 configurations")
+			}
+			configs = append(configs, Defaults(lc))
+			return nil
+		}
+		values, ok := axes[keys[i]]
+		if !ok {
+			return expand(i + 1)
+		}
+		if len(values) == 0 {
+			return fmt.Errorf("matrix axis has no alternatives")
+		}
+		parts := strings.Split(keys[i], ".")
+		at := tree
+		for _, p := range parts[:len(parts)-1] {
+			if at[p] == nil {
+				at[p] = map[string]any{}
+			}
+			at = at[p].(map[string]any)
+		}
+		for _, value := range values {
+			at[parts[len(parts)-1]] = value
+			if err := expand(i + 1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	err := expand(0)
+	return configs, err
 }
 
 // Deps are the services a Bench needs from its caller.
 type Deps struct {
+	Gate   *secretscan.Scanner
 	Runner func(name string) (Runner, error)
 	// Push uploads a packed Capsule directory through the secret gate.
 	Push func(ctx context.Context, dir string) error
@@ -270,7 +301,11 @@ func Run(ctx context.Context, plan Plan, deps Deps) (*Report, error) {
 	}
 	for _, cell := range plan.Cells {
 		cr := CellReport{Fixture: cell.Fixture.Name, Cell: cell.Hash(), Intent: cell.Fixture.Intent, Repo: cell.Fixture.Repo, Lane: cell.Lane, K: plan.K}
-		runner, rerr := deps.Runner(cell.Lane.Runner)
+		runner := cell.Runner
+		var rerr error
+		if runner == nil {
+			runner, rerr = deps.Runner(cell.Lane.Runner)
+		}
 		for k := 1; k <= plan.K; k++ {
 			if ctx.Err() != nil {
 				return rep, ctx.Err()
@@ -295,12 +330,26 @@ func Run(ctx context.Context, plan Plan, deps Deps) (*Report, error) {
 				Intent: cell.Fixture.Intent, Repo: cell.Fixture.Repo, RepoDir: cell.Fixture.RepoDir, BaseSHA: cell.Fixture.BaseSHA,
 				Lane: cell.Lane, Brief: cell.Fixture.Brief, Harness: cell.Harness, Verifier: cell.Fixture.Verifier,
 				Tags: tags, Env: deps.Env, Ring0: deps.Ring0, Price: cell.Price, Now: deps.Now, VerifyOnly: cell.VerifyOnly,
-				QueuedAt: queued, Budget: deps.Budget,
+				QueuedAt: queued, Budget: deps.Budget, AgentVerifier: cell.AgentVerifier, Retry: len(cell.Alternates) > 0,
 			}
-			if deps.Scent != nil && strings.HasPrefix(cell.Lane.ContextPolicy, "push") {
+			if deps.Scent != nil && cell.wantsScent() {
 				spec.Scent = deps.Scent(ctx, cell)
 			}
 			res, err := Execute(ctx, runner, spec)
+			lr.EffectiveLane = spec.Lane
+			for i, alt := range cell.Alternates {
+				if !errors.Is(err, errRetryHarness) {
+					break
+				}
+				spec.Lane, spec.Harness, spec.Verifier, spec.AgentVerifier, spec.Price = alt.Lane, alt.Harness, alt.Fixture.Verifier, alt.AgentVerifier, alt.Price
+				spec.Retry = i+1 < len(cell.Alternates)
+				spec.Scent = ""
+				if deps.Scent != nil && alt.wantsScent() {
+					spec.Scent = deps.Scent(ctx, alt)
+				}
+				lr.EffectiveLane = spec.Lane
+				res, err = Execute(ctx, alt.Runner, spec)
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return rep, ctx.Err()

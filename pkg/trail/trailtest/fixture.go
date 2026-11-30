@@ -195,7 +195,7 @@ func (f *Fixture) Capsule(spec CapsuleSpec) string {
 		}
 	}
 	lc := spec.Lane
-	if lc == (capsule.LaneConfig{}) {
+	if lc.IsZero() {
 		lc = capsule.LaneConfig{Model: "example-model", Harness: "example-agent", Effort: "high", ContextPolicy: "push", Runner: "local"}
 	}
 	started := epoch.Add(time.Duration(f.caps) * time.Hour)

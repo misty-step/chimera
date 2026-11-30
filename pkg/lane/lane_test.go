@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -280,7 +281,7 @@ func TestM1_4_RunEqualsBenchK1(t *testing.T) {
 	run := mustRun(t, Plan{K: 1, Cells: []Cell{c}}, deps)
 	bench := mustRun(t, Plan{ID: "greeting", K: 1, Cells: []Cell{c}}, deps)
 	a, b := run.Cells[0], bench.Cells[0]
-	if a.Cell != b.Cell || a.Intent != b.Intent || a.Lane != b.Lane || a.PassRate != b.PassRate || a.AllPass != b.AllPass || a.K != b.K {
+	if a.Cell != b.Cell || a.Intent != b.Intent || !reflect.DeepEqual(a.Lane, b.Lane) || a.PassRate != b.PassRate || a.AllPass != b.AllPass || a.K != b.K {
 		t.Fatalf("cells differ:\n%+v\n%+v", a, b)
 	}
 	la, lb := a.Lanes[0], b.Lanes[0]
@@ -465,7 +466,7 @@ axes:
 	if m.K != 3 || len(m.ID) != 12 || m.Fixtures[1].Verifier.Name != "default" || m.Fixtures[0].Verifier.Timeout != "30s" {
 		t.Fatalf("%+v", m)
 	}
-	lcs := m.Axes.LaneConfigs()
+	lcs := m.Configs
 	var got []string
 	for _, lc := range lcs {
 		got = append(got, lc.Model+"/"+lc.Harness+"/"+lc.Effort+"/"+lc.ContextPolicy+"/"+lc.Runner)

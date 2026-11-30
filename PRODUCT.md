@@ -119,6 +119,14 @@ context_policy ∈ { none, push, push+pull }
   and writes `verdicts.json`; otherwise its exit code becomes a criterion. A timeout fails. With
   `cross_family: true` the nested spec must have a different model family. Set `model_family` explicitly
   or use a model identifier whose first segment (before `-`, `/`, `:`, `.`, or `_`) names its family.
+- Harnesses read the canonical spec from `CHIMERA_LANE_FILE` (also `{{.LaneFile}}`). Harness adapters
+  apply the system prompt, skills, MCPs and tools; Chimera does not install them. MCP `env_refs` maps
+  an environment variable name to a credential reference.
+- Named sandbox environments provide credentials; the spec identifies references, not a selective grant
+  within an environment. Local worktrees cannot enforce those bindings or restrict the network. A
+  nested agent verifier is terminal and shares the builder's sandbox so it can judge the resulting tree.
+- Fallbacks replace top-level fields in order, each on a fresh checkout. A harness signals retry on
+  quota (exit 75) or refusal (exit 77); the Capsule records the effective attempt.
 - `chimera bench --matrix <file>` freezes fixtures `(repo, base_sha, task_brief, verifier)` and fans out `K`
   identical-start lanes over the cross product of any LaneConfig axes. Every lane is a tagged Capsule
   (`bench:<id>`, `cell:<hash>`, `k:<n>`).

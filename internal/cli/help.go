@@ -95,7 +95,7 @@ func helpTop() string {
 	b.WriteString(table("  ", rows))
 	b.WriteString("\nglobal flags:\n")
 	b.WriteString(table("  ", flagRows(globals)))
-	b.WriteString("\n" + exitLine)
+	b.WriteString(exitLine)
 	return b.String()
 }
 

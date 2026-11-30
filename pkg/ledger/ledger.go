@@ -485,7 +485,7 @@ func Derive(l *capsule.Local) ([]Entry, *Lane, error) {
 		}
 	}
 	lc := m.Lane
-	if lc != (capsule.LaneConfig{}) {
+	if !lc.IsZero() {
 		fmt.Fprintf(&body, "lane %s\n", strings.Join(nonEmpty(lc.Runner, lc.Model, lc.Harness, lc.Skill, lc.Effort, lc.ContextPolicy), " "))
 	}
 	if len(m.Tags) > 0 {
@@ -540,7 +540,7 @@ func Derive(l *capsule.Local) ([]Entry, *Lane, error) {
 
 	var lane *Lane
 	metrics, hasMetrics := l.Metrics()
-	if lc != (capsule.LaneConfig{}) || hasMetrics || m.Tag("bench") != "" {
+	if !lc.IsZero() || hasMetrics || m.Tag("bench") != "" {
 		lane = &Lane{Capsule: addr, Bench: m.Tag("bench"), Cell: m.Tag("cell"), Model: lc.Model, Harness: lc.Harness,
 			Effort: lc.Effort, ContextPolicy: lc.ContextPolicy}
 		lane.K, _ = strconv.Atoi(m.Tag("k"))

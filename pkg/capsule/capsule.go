@@ -26,17 +26,6 @@ const ManifestName = "capsule.json"
 // Schema identifies the manifest format.
 const Schema = "chimera.capsule/v1"
 
-// LaneConfig is the full lane description recorded in every Capsule.
-type LaneConfig struct {
-	Model         string `json:"model" yaml:"model"`
-	Harness       string `json:"harness" yaml:"harness"`
-	Skill         string `json:"skill" yaml:"skill"`
-	Prompt        string `json:"prompt" yaml:"prompt"`
-	Effort        string `json:"effort" yaml:"effort"`
-	ContextPolicy string `json:"context_policy" yaml:"context_policy"`
-	Runner        string `json:"runner" yaml:"runner"`
-}
-
 // Member is one file of the bundle other than capsule.json.
 type Member struct {
 	Path   string `json:"path"`

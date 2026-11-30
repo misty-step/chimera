@@ -45,6 +45,9 @@ type Spec struct {
 	Brief    string // task brief; with Lane.Prompt it forms the prompt file
 	Harness  Command
 	Verifier Command
+
+	AgentVerifier *capsule.LaneConfig
+	Retry         bool
 	// VerifyOnly skips the harness: the lane judges the tree at BaseSHA as it
 	// is. Land uses it to verify the tree that will land (PRODUCT.md §2.5).
 	VerifyOnly bool
@@ -391,6 +394,7 @@ func (r *recorder) ingest(step string, data, seen []byte) {
 // vars are the fields a command template may use.
 type vars struct {
 	PromptFile, ScentFile, OutDir, Workspace       string
+	LaneFile, Reasoning, SystemPrompt              string
 	Model, Effort, Skill, Prompt, ContextPolicy    string
 	Intent, Checkpoint, Brief, Harness, RunnerName string
 }
@@ -416,6 +420,8 @@ func render(argv []string, v vars) ([]string, error) {
 // a harness that fails or times out still yields a Capsule, with a failing
 // verdict rather than a missing one.
 func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err error) {
+	ctx, cancel := laneTimeout(ctx, spec.Lane.Sandbox)
+	defer cancel()
 	now := spec.Now
 	if now == nil {
 		now = time.Now
@@ -453,32 +459,14 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	rec := &recorder{checkpoint: checkpoint}
 	rec.add(Event{Event: "start", BaseSHA: spec.BaseSHA, Tree: tree})
 
-	prompt := strings.TrimSpace(spec.Lane.Prompt + "\n\n" + spec.Brief)
-	if err := ws.Put(ctx, "prompt.md", []byte(prompt+"\n")); err != nil {
+	v, env, prompt, err := prepareAgent(ctx, ws, spec, spec.Lane, checkpoint, "")
+	if err != nil {
 		return nil, err
 	}
 	if !spec.VerifyOnly && prompt != "" {
-		// The prompt is evidence: what the harness was asked, word for word.
 		rec.add(Event{Event: "prompt", Step: "lane", Body: bound(prompt)})
 	}
-	v := vars{
-		PromptFile: ws.OutDir() + "/prompt.md", OutDir: ws.OutDir(), Workspace: ws.Dir(),
-		Model: spec.Lane.Model, Effort: spec.Lane.Effort, Skill: spec.Lane.Skill, Prompt: spec.Lane.Prompt,
-		ContextPolicy: spec.Lane.ContextPolicy, Intent: spec.Intent, Checkpoint: checkpoint, Brief: spec.Brief,
-		Harness: spec.Lane.Harness, RunnerName: runner.Name(),
-	}
-	env := append([]string{
-		"CHIMERA_OUT=" + ws.OutDir(), "CHIMERA_PROMPT_FILE=" + v.PromptFile, "CHIMERA_INTENT=" + spec.Intent,
-		"CHIMERA_CHECKPOINT=" + checkpoint, "CHIMERA_MODEL=" + spec.Lane.Model, "CHIMERA_EFFORT=" + spec.Lane.Effort,
-		"CHIMERA_CONTEXT_POLICY=" + spec.Lane.ContextPolicy, "CHIMERA_TRACE_FILE=" + ws.OutDir() + "/" + TraceFile,
-	}, spec.Env...)
-	if strings.HasPrefix(spec.Lane.ContextPolicy, "push") {
-		if err := ws.Put(ctx, "scent.txt", []byte(spec.Scent)); err != nil {
-			return nil, err
-		}
-		v.ScentFile = ws.OutDir() + "/scent.txt"
-		env = append(env, "CHIMERA_SCENT_FILE="+v.ScentFile)
-	}
+	v.RunnerName = runner.Name()
 
 	// Lanes run with Ring-0 paths read-only. Their blob IDs are recorded now
 	// and compared after the verifier, independent of the diff.
@@ -543,10 +531,15 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if spec.Retry && (hres.ExitCode == 75 || hres.ExitCode == 77) {
+		return nil, errRetryHarness
+	}
 	switch {
 	case hres.TimedOut:
 		addVerdict(capsule.Verdict{ID: "harness", Criterion: "harness completes within its timeout", Pass: false,
 			Evidence: fmt.Sprintf("timed out after %s", spec.Harness.Timeout)})
+	case hres.ExitCode == 75 || hres.ExitCode == 77:
+		addVerdict(capsule.Verdict{ID: "harness", Criterion: "harness did not report quota or refusal", Pass: false})
 	case hres.Err != "":
 		addVerdict(capsule.Verdict{ID: "harness", Criterion: "harness starts", Pass: false, Evidence: hres.Err})
 	}
@@ -554,6 +547,17 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	// Verifier: run after the harness, whatever the harness did.
 	_ = ws.Exec(ctx, []string{"rm", "-f", ws.OutDir() + "/" + capsule.MemberVerdicts}, nil, time.Minute)
 	var vres ExecResult
+	if lc := spec.AgentVerifier; lc != nil {
+		spec.Brief = ""
+		v, env, prompt, err = prepareAgent(ctx, ws, spec, *lc, checkpoint, "verifier-")
+		if err != nil {
+			return nil, err
+		}
+		if prompt != "" {
+			rec.add(Event{Event: "prompt", Step: "verifier", Body: bound(prompt)})
+		}
+		v.RunnerName = runner.Name()
+	}
 	vargv, verr := render(spec.Verifier.Argv, v)
 	if verr != nil || len(vargv) == 0 {
 		vres = ExecResult{ExitCode: -1, Err: "verifier command is not runnable"}
@@ -576,6 +580,8 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 			Evidence: fmt.Sprintf("timed out after %s", spec.Verifier.Timeout)})
 	case vres.Err != "":
 		addVerdict(capsule.Verdict{ID: "verifier", Criterion: "verifier starts", Pass: false, Evidence: vres.Err})
+	case spec.AgentVerifier != nil && vres.ExitCode != 0:
+		addVerdict(capsule.Verdict{ID: "verifier", Criterion: "agent verifier exits 0", Pass: false})
 	case rerr == nil:
 		var vs []capsule.Verdict
 		if json.Unmarshal(written, &vs) != nil || len(vs) == 0 {

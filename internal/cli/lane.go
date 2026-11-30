@@ -20,6 +20,9 @@ import (
 )
 
 var (
+	runFlags     = []flagSpec{flagIntent, flagLane, flagLaneFile, flagLaneJSON, flagVerifier, flagBrief, flagBase, flagRepo, flagApply, flagMessage, flagJSON}
+	flagLaneFile = flagSpec{Long: "lane-file", Arg: "path", Help: "declarative lane config (JSON or YAML)"}
+	flagLaneJSON = flagSpec{Long: "lane-json", Arg: "json", Help: "inline declarative lane config"}
 	flagLane     = flagSpec{Long: "lane", Arg: "name", Help: "lane from the config's lanes"}
 	flagVerifier = flagSpec{Long: "verifier", Arg: "name", Help: "verifier from the config's verifiers (default: default)"}
 	flagBrief    = flagSpec{Long: "brief", Arg: "text", Help: "task brief appended to the lane's prompt"}
@@ -47,6 +50,7 @@ func (c *ctx) laneDeps(cfg *config.Config, store objstore.Store, root, repo stri
 	ledgerPath, lerr := c.ledgerPath(cfg)
 	globs := normGlobs(cfg.Ring0.Paths)
 	deps := lane.Deps{
+		Gate: scanner,
 		Runner: func(name string) (lane.Runner, error) {
 			switch name {
 			case "", "local":
@@ -159,27 +163,14 @@ type runResult struct {
 }
 
 func runRun(c *ctx) error {
-	name := c.flags["lane"]
-	if c.flags["intent"] == "" || name == "" {
-		return usageErr("", "--intent and --lane are required", "nothing ran")
+	if c.flags["intent"] == "" {
+		return usageErr("", "--intent is required", "nothing ran")
 	}
 	cfg, err := c.loadConfig()
 	if err != nil {
 		return err
 	}
-	lc, ok := cfg.Lanes[name]
-	if !ok {
-		return usageErr("lane "+strconv.Quote(name), "not configured", "add it under lanes in chimera.yaml")
-	}
-	harness, err := harnessCommand(cfg, lc.Harness)
-	if err != nil {
-		return err
-	}
-	verifierName := c.flags["verifier"]
-	if verifierName == "" {
-		verifierName = "default"
-	}
-	verifier, err := verifierCommand(cfg, verifierName)
+	lc, name, err := c.loadLane(cfg)
 	if err != nil {
 		return err
 	}
@@ -214,20 +205,26 @@ func runRun(c *ctx) error {
 	if err != nil {
 		return err
 	}
-	policy := lc.ContextPolicy
-	if policy == "" {
-		policy = "none"
+	if len(deps.Gate.ScanText("lane", name)) != 0 {
+		return failed("lane", fmt.Errorf("secret gate refused the lane name"), "nothing ran")
 	}
-	runner := lc.Runner
-	if runner == "" {
-		runner = "local"
+	f := lane.Fixture{Name: name, Repo: repo, RepoDir: root, BaseSHA: base, Brief: c.flags["brief"], Intent: intent}
+	if lc.Verifier == nil {
+		verifierName := c.flags["verifier"]
+		if verifierName == "" {
+			verifierName = "default"
+		}
+		if f.Verifier, err = verifierCommand(cfg, verifierName); err != nil {
+			return err
+		}
+	} else if c.flags["verifier"] != "" {
+		return usageErr("verifier", "--verifier conflicts with the lane config", "nothing ran")
 	}
-	plan := lane.Plan{K: 1, Tags: []string{"lane:" + name}, Cells: []lane.Cell{{
-		Fixture: lane.Fixture{Name: name, Repo: repo, RepoDir: root, BaseSHA: base, Brief: c.flags["brief"], Verifier: verifier, Intent: intent},
-		Lane: capsule.LaneConfig{Model: lc.Model, Harness: lc.Harness, Skill: lc.Skill, Prompt: lc.Prompt, Effort: lc.Effort,
-			ContextPolicy: policy, Runner: runner},
-		Harness: harness, Price: price(cfg, lc.Model),
-	}}}
+	cell, err := c.resolveCell(cfg, f, lc, deps)
+	if err != nil {
+		return err
+	}
+	plan := lane.Plan{K: 1, Tags: []string{"lane:" + name}, Cells: []lane.Cell{cell}}
 	rep, err := lane.Run(c, plan, deps)
 	c.clearProgress()
 	if err != nil && (rep == nil || len(rep.Cells) == 0) {
@@ -239,7 +236,7 @@ func runRun(c *ctx) error {
 		return &cliError{code: ExitError, object: "lane " + name, msg: lower(lr.Error), next: "no capsule recorded"}
 	}
 	res := runResult{Schema: "chimera.run/v1", Capsule: lr.Capsule, Intent: intent, Checkpoint: lr.Checkpoint, Repo: repo, BaseSHA: base,
-		Tree: lr.Tree, Lane: plan.Cells[0].Lane, WallMS: lr.WallMS, Timing: lr.Timing, Scope: lr.Scope, CostUSD: lr.CostUSD, Pass: lr.Pass, Verdicts: lr.Verdicts,
+		Tree: lr.Tree, Lane: lr.EffectiveLane, WallMS: lr.WallMS, Timing: lr.Timing, Scope: lr.Scope, CostUSD: lr.CostUSD, Pass: lr.Pass, Verdicts: lr.Verdicts,
 		Trailers: map[string]string{gitx.TrailerIntent: intent, gitx.TrailerCapsule: lr.Capsule}}
 
 	var applyErr error
@@ -387,9 +384,6 @@ func runBench(c *ctx) error {
 				return err
 			}
 		} else {
-			if len(mf.Verifier.Command) == 0 {
-				return usageErr(file, fmt.Sprintf("fixture %d: no verifier", i+1), "nothing ran")
-			}
 			verifier = lane.Command{Argv: mf.Verifier.Command, Timeout: duration(mf.Verifier.Timeout, lane.DefaultVerifierTimeout)}
 		}
 		f := lane.Fixture{Name: mf.Name, Repo: c.repoName(cfg, root), RepoDir: root, BaseSHA: base, Brief: mf.TaskBrief, Verifier: verifier}
@@ -399,15 +393,6 @@ func runBench(c *ctx) error {
 		f.Intent = lane.TaskIntent(f)
 		fixtures = append(fixtures, f)
 	}
-	for _, f := range fixtures {
-		for _, lc := range m.Axes.LaneConfigs() {
-			harness, err := harnessCommand(cfg, lc.Harness)
-			if err != nil {
-				return err
-			}
-			plan.Cells = append(plan.Cells, lane.Cell{Fixture: f, Lane: lc, Harness: harness, Price: price(cfg, lc.Model)})
-		}
-	}
 	store, err := c.openStore(cfg)
 	if err != nil {
 		return err
@@ -416,6 +401,15 @@ func runBench(c *ctx) error {
 	deps, err := c.laneDeps(cfg, store, root, c.repoName(cfg, root))
 	if err != nil {
 		return err
+	}
+	for _, f := range fixtures {
+		for _, lc := range m.Configs {
+			cell, err := c.resolveCell(cfg, f, lc, deps)
+			if err != nil {
+				return err
+			}
+			plan.Cells = append(plan.Cells, cell)
+		}
 	}
 	rep, runErr := lane.Run(c, plan, deps)
 	c.clearProgress()
