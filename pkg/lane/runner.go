@@ -441,10 +441,14 @@ func (w *boatWS) Read(ctx context.Context, name string) ([]byte, error) {
 		return nil, fmt.Errorf("invalid output path")
 	}
 	p := shellQuote(boatRoot + "/out/" + filepath.ToSlash(name))
-	if r := w.sh(ctx, time.Minute, "test -f "+p); r.ExitCode == 1 && r.Err == "" {
-		return nil, fs.ErrNotExist
-	} else if r.ExitCode != 0 || r.Err != "" {
+	// Boat may report both SSH failures and nonzero remote exit codes as
+	// exit 1. Report absence explicitly on a successful SSH call instead.
+	probe := w.sh(ctx, time.Minute, "test -f "+p+" || printf missing")
+	if probe.ExitCode != 0 || probe.Err != "" {
 		return nil, fmt.Errorf("boat ssh failed")
+	}
+	if string(probe.Stdout) == "missing" {
+		return nil, fs.ErrNotExist
 	}
 	r := w.sh(ctx, 5*time.Minute, "cat "+p)
 	if r.ExitCode != 0 || r.Err != "" {

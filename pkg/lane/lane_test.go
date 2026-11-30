@@ -374,7 +374,7 @@ case "$cmd" in
     echo "$stage" >> "$FAKE_BOAT_ROOT/stages.log"
     if test "${FAKE_BOAT_FAIL:-}" = "$stage"; then
       echo 'fixture diagnostic: do not surface' >&2
-      exit 42
+      exit 1
     fi
     cd "$FAKE_BOAT_ROOT/$id" && HOME="$FAKE_BOAT_ROOT/$id" GIT_CONFIG_GLOBAL=/dev/null sh -c "$*" ;;
   delete)
