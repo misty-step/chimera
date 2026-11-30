@@ -242,6 +242,8 @@ type LaneReport struct {
 	Verdicts   []capsule.Verdict `json:"verdicts"`
 	Transcript []Event           `json:"-"`
 	Diff       []byte            `json:"-"`
+
+	EffectiveLane capsule.LaneConfig `json:"-"`
 }
 
 // CellReport is one row of the Bench table.
