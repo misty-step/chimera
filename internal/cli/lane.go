@@ -17,6 +17,7 @@ import (
 	"chimera/pkg/lane"
 	"chimera/pkg/ledger"
 	"chimera/pkg/objstore"
+	"chimera/pkg/secretscan"
 )
 
 var (
@@ -47,6 +48,10 @@ func (c *ctx) laneDeps(cfg *config.Config, store objstore.Store, root, repo stri
 	if err != nil {
 		return lane.Deps{}, err
 	}
+	return c.laneDepsWithGate(cfg, store, root, repo, scanner), nil
+}
+
+func (c *ctx) laneDepsWithGate(cfg *config.Config, store objstore.Store, root, repo string, scanner *secretscan.Scanner) lane.Deps {
 	ledgerPath, lerr := c.ledgerPath(cfg)
 	globs := normGlobs(cfg.Ring0.Paths)
 	deps := lane.Deps{
@@ -110,7 +115,7 @@ func (c *ctx) laneDeps(cfg *config.Config, store objstore.Store, root, repo stri
 			return sc.Text()
 		}
 	}
-	return deps, nil
+	return deps
 }
 
 func indexLedger(ctx context.Context, path string, src ledger.Source) error {
@@ -205,10 +210,11 @@ func runRun(c *ctx) error {
 		return err
 	}
 	repo := c.repoName(cfg, root)
-	deps, err := c.laneDeps(cfg, store, root, repo)
+	terms, err := c.gateTerms(cfg)
 	if err != nil {
 		return err
 	}
+	deps := c.laneDepsWithGate(cfg, store, root, repo, secretscan.New(terms))
 	if len(deps.Gate.ScanText("lane", name)) != 0 {
 		return failed("lane", fmt.Errorf("secret gate refused the lane name"), "nothing ran")
 	}
@@ -243,7 +249,7 @@ func runRun(c *ctx) error {
 		if indexErr != nil {
 			return failed("ledger", indexErr, "capsule "+lr.Capsule+" recorded but not indexed; run 'chimera ledger index'")
 		}
-		return c.handoff(lr, f.Brief, deps)
+		return c.handoff(lr, f.Brief, deps.Gate, terms)
 	}
 	res := runResult{Schema: "chimera.run/v1", Capsule: lr.Capsule, Intent: intent, Checkpoint: lr.Checkpoint, Repo: repo, BaseSHA: base,
 		Tree: lr.Tree, Lane: lr.EffectiveLane, WallMS: lr.WallMS, Timing: lr.Timing, Scope: lr.Scope, CostUSD: lr.CostUSD, Pass: lr.Pass, Verdicts: lr.Verdicts,

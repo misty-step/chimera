@@ -29,11 +29,19 @@ func (c *ctx) openStore(cfg *config.Config) (objstore.Store, error) {
 // gate builds the secret gate: built-in rules, every tenant value in the
 // loaded config, and the denylist. An unreadable denylist fails closed.
 func (c *ctx) gate(cfg *config.Config) (*secretscan.Scanner, error) {
+	terms, err := c.gateTerms(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return secretscan.New(terms), nil
+}
+
+func (c *ctx) gateTerms(cfg *config.Config) ([]secretscan.Term, error) {
 	deny, err := cfg.DenylistTerms()
 	if err != nil {
 		return nil, &cliError{code: ExitError, object: "denylist file", msg: strings.TrimPrefix(err.Error(), "denylist file "), next: "nothing uploaded"}
 	}
-	return secretscan.New(append(cfg.TenantTerms(), deny...)), nil
+	return append(cfg.TenantTerms(), deny...), nil
 }
 
 // ledgerPath resolves ledger.path, defaulting to the XDG state directory.

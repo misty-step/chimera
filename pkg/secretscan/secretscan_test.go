@@ -2,7 +2,9 @@ package secretscan
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -83,5 +85,27 @@ func TestM1_1_FindingNeverCarriesValue(t *testing.T) {
 		if strings.Contains(strings.ToLower(f.String()), term) {
 			t.Fatalf("finding echoes the term: %s", f)
 		}
+	}
+}
+
+func TestM4_4_SettleCommandDigestAndConfigPathAreNotCredentials(t *testing.T) {
+	digest := sha256.Sum256([]byte("pending capsule manifest"))
+	path := "/home/example/.config/chimera/chimera.yaml"
+	profile := "sample-team"
+	scanner := New(nil)
+	for _, text := range []string{
+		"sha256:" + hex.EncodeToString(digest[:]),
+		path,
+		profile,
+		"chimera lane settle --capsule sha256:" + hex.EncodeToString(digest[:]) +
+			" --verdicts verdicts.json --json --config '" + path + "' --profile '" + profile + "'",
+	} {
+		if got := scanner.ScanText("settle_command", text); len(got) != 0 {
+			t.Fatalf("safe handoff text triggered built-in rules: %v", Rules(got))
+		}
+	}
+	scanner = New([]Term{{Value: profile, Rule: RuleTenantTerm}})
+	if got := Rules(scanner.ScanText("settle_command", profile)); !slices.Equal(got, []string{RuleTenantTerm}) {
+		t.Fatalf("profile collision should be a tenant-term finding, got %v", got)
 	}
 }
