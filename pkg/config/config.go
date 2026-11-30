@@ -529,7 +529,7 @@ func (c *Config) tenantTerms(audit bool) []secretscan.Term {
 		repos = append(repos, c.Forge.Repo)
 	}
 	for name, p := range c.Profiles {
-		if !audit && name == c.activeProfileName {
+		if !audit && c.activeProfileName != "" && name == c.activeProfileName {
 			continue
 		}
 		add(secretscan.RuleTenantTerm, name)
