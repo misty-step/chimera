@@ -510,7 +510,7 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		}
 	}
 
-	var verdicts []capsule.Verdict
+	verdicts := []capsule.Verdict{}
 	addVerdict := func(vd capsule.Verdict) {
 		pass := vd.Pass
 		seq := rec.add(Event{Event: "verdict", ID: vd.ID, Criterion: vd.Criterion, Pass: &pass})
@@ -726,7 +726,7 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	}
 	sealer := capsule.NewSealer(dir)
 	body := len(rec.events)
-	vjson, _ := json.MarshalIndent(append([]capsule.Verdict{}, verdicts...), "", "  ")
+	vjson, _ := json.MarshalIndent(verdicts, "", "  ")
 	for _, m := range []struct {
 		name string
 		data []byte

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -22,8 +21,6 @@ const (
 	externalHandoffMember = "proof/external-handoff.json"
 	externalVerdictMember = "proof/external-verdict.json"
 )
-
-var gitObjectID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 type externalWork struct {
 	HeadTree string `json:"head_tree"`

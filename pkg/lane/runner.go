@@ -288,6 +288,7 @@ func (b Boat) bin() string {
 }
 
 var boatIDRE = regexp.MustCompile(`^bx_[A-Za-z0-9]+$`)
+var gitObjectID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 const boatRoot = "chimera-lane"
 
