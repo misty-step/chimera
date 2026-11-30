@@ -393,14 +393,14 @@ timing:
 - Local harnesses, verifiers, and classifiers do not inherit `CHIMERA_PROFILE_*` or `BOAT_API_KEY`.
   The Boat control-plane CLI uses only its configured credentials when a profile is selected.
 - The runtime gate excludes the selected profile as a source of forbidden profile names, forge
-  repository identifiers (`owner/name`), and derived forge owners. The names, repositories, and
-  derived owners of every other profile remain forbidden, even if a term is shared with the selected
-  profile. Lane configs, task briefs, and repository names are screened before provisioning. The same
-  gate screens handoffs and Capsules, including their artifacts.
+  repository identifiers (`owner/name`), derived forge owners, and object-store bucket names. Those
+  terms remain forbidden when supplied by any other profile, even if shared with the selected profile.
+  Lane configs, task briefs, and repository names are screened before provisioning. The same gate
+  screens handoffs and Capsules, including their artifacts.
 - Ambient and configured profile secrets remain gate terms, including with a file store and Git
-  forge. Store buckets and endpoint hosts (including those of the selected profile), other tenant
-  values in the loaded runtime config, the explicit denylist, and built-in rules still apply.
-- `chimera lint tenant-leak` audits all profile identities, including the selected profile if given.
+  forge. All store endpoint hosts, other tenant values in the loaded runtime config, the explicit
+  denylist, and built-in rules still apply.
+- `chimera lint tenant-leak` audits all profile identities, including the selected profile's bucket.
   With no selected profile, both runtime screening and audit include all configured profiles.
 
 ---

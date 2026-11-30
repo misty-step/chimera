@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -213,4 +214,132 @@ profiles:
 			assertRefused(t, invoke(profile, nil, "lint", "tenant-leak", "probe.txt"), term, secretscan.RuleTenantTerm)
 		}
 	}
+}
+
+func TestM4_2_RuntimeGateExcludesOnlyActiveBucketSource(t *testing.T) {
+	const (
+		active      = "sample-team"
+		bucket      = "acme-local-capsules"
+		otherBucket = "acme-other-capsules"
+		harnessLog  = "proof/harness.log"
+	)
+	instructions := "Trace storage uses " + bucket + ".\n"
+	repo := fixtureRepo(t, map[string]string{
+		"AGENTS.md": instructions, "PRODUCT.md": "# product\n", "DESIGN.md": "# design\n",
+	})
+	state := t.TempDir()
+	writeFiles(t, state, map[string]string{"denylist": "# initially empty\n"})
+	fake, storeEnv := loopback(t)
+	endpoint := storeEnv["CHIMERA_STORE_ENDPOINT"]
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := fmt.Sprintf(`
+store: {endpoint: 'file://%[1]s/default'}
+ledger: {path: '%[1]s/ledger.db'}
+tenant: {denylist_file: '%[1]s/denylist'}
+harnesses:
+  probe: {command: [cat, AGENTS.md]}
+verifiers:
+  default: {command: [true]}
+lanes:
+  probe: {harness: probe, model: example-model}
+profiles:
+  %[3]s:
+    object_store: {endpoint: '%[4]s', bucket: '%[5]s'}
+    forge: {kind: git, dir: '%[2]s'}
+    sandbox: {runner: local}
+    lane: probe
+  sample-lab:
+    object_store: {endpoint: 'file://%[1]s/other', bucket: '%[6]s'}
+    forge: {kind: git, dir: '%[2]s'}
+    sandbox: {runner: local}
+    lane: probe
+`, state, repo, active, endpoint, bucket, otherBucket)
+	cfg := writeConfig(t, base)
+	sharedCfg := writeConfig(t, strings.Replace(base, otherBucket, bucket, 1))
+	invoke := func(cfg, profile string, extraEnv map[string]string, args ...string) result {
+		t.Helper()
+		global := []string{"--config", cfg, "--json"}
+		if profile != "" {
+			global = append(global, "--profile", profile)
+		}
+		env := map[string]string{
+			"CHIMERA_PROFILE_SAMPLE_TEAM_S3_ACCESS_KEY_ID":     storeEnv["CHIMERA_S3_ACCESS_KEY_ID"],
+			"CHIMERA_PROFILE_SAMPLE_TEAM_S3_SECRET_ACCESS_KEY": storeEnv["CHIMERA_S3_SECRET_ACCESS_KEY"],
+		}
+		for k, v := range extraEnv {
+			env[k] = v
+		}
+		return run(t, repo, env, append(global, args...)...)
+	}
+
+	for _, tc := range []struct{ name, brief string }{
+		{"bucket in harness output", "Read the tracked instructions"},
+		{"bucket in brief and harness output", instructions},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := invoke(cfg, active, nil, "run", "--intent", "folio", "--brief", tc.brief)
+			var got runResult
+			if r.code != ExitOK || json.Unmarshal([]byte(r.stdout), &got) != nil || !got.Pass || got.Capsule == "" {
+				t.Fatalf("run with the active bucket did not store a passing Capsule (exit %d): %s", r.code, r.stderr)
+			}
+			out := filepath.Join(t.TempDir(), "capsule")
+			if r := invoke(cfg, active, nil, "capsule", "get", got.Capsule, "--out", out); r.code != ExitOK {
+				t.Fatalf("readback of stored Capsule failed (exit %d)", r.code)
+			}
+			log, err := os.ReadFile(filepath.Join(out, harnessLog))
+			if err != nil || string(log) != instructions {
+				t.Fatal("stored harness log does not contain the original instructions")
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, config, profile, term, rule string
+		env                               map[string]string
+	}{
+		{name: "active host", config: cfg, profile: active, term: u.Hostname(), rule: secretscan.RuleTenantTerm},
+		{name: "other bucket", config: cfg, profile: active, term: otherBucket, rule: secretscan.RuleTenantTerm},
+		{name: "shared bucket", config: sharedCfg, profile: active, term: bucket, rule: secretscan.RuleTenantTerm},
+		{name: "no active profile", config: cfg, term: bucket, rule: secretscan.RuleTenantTerm},
+		{name: "bucket is also a secret", config: cfg, profile: active, term: bucket, rule: secretscan.RuleConfiguredSecret,
+			env: map[string]string{"CHIMERA_PROFILE_SAMPLE_LAB_FORGE_TOKEN": bucket}},
+		{name: "bucket is also denylisted", config: cfg, profile: active, term: bucket, rule: secretscan.RuleDenylistTerm},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.rule == secretscan.RuleDenylistTerm {
+				writeFiles(t, state, map[string]string{"denylist": strings.ToUpper(bucket) + "\n"})
+				t.Cleanup(func() { writeFiles(t, state, map[string]string{"denylist": "# reset\n"}) })
+			}
+			dir := t.TempDir()
+			writeFiles(t, dir, map[string]string{harnessLog: tc.term + "\n"})
+			checkpoint, err := capsule.NewCheckpoint(time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := capsule.Pack(dir, capsule.Meta{Intent: fxIntent, Checkpoint: checkpoint}); err != nil {
+				t.Fatal(err)
+			}
+			requests := fake.Requests()
+			r := invoke(tc.config, tc.profile, tc.env, "capsule", "push", dir)
+			if r.code != ExitError || !strings.Contains(r.stdout, `"rule":"`+tc.rule+`"`) ||
+				!strings.Contains(r.stdout, `"path":"`+harnessLog+`"`) ||
+				strings.Contains(strings.ToLower(r.stdout+r.stderr), strings.ToLower(tc.term)) {
+				t.Fatalf("expected a safe %s refusal on the harness log (exit %d)", tc.rule, r.code)
+			}
+			if fake.Requests() != requests {
+				t.Fatal("a refused capsule reached the object store")
+			}
+		})
+	}
+
+	t.Run("lint audits the active bucket", func(t *testing.T) {
+		r := invoke(cfg, active, nil, "lint", "tenant-leak", "AGENTS.md")
+		if r.code != ExitError || !strings.Contains(r.stdout, `"rule":"`+secretscan.RuleTenantTerm+`"`) ||
+			!strings.Contains(r.stdout, `"path":"AGENTS.md"`) || strings.Contains(r.stdout+r.stderr, bucket) {
+			t.Fatalf("lint did not screen the active bucket without echoing it (exit %d)", r.code)
+		}
+	})
 }
