@@ -90,11 +90,11 @@ func Settle(ctx context.Context, store objstore.Store, gate *secretscan.Scanner,
 	var work externalWork
 	oldVerdicts, err := parent.Verdicts()
 	if err != nil || len(oldVerdicts) > 0 || !slices.Contains(m.Tags, pendingExternal) ||
-		!ExternalVerifier(m.Lane) || Validate(m.Lane) != nil || slices.Contains(m.Tags, "verifier:settled_external") ||
-		json.Unmarshal(parent.Members[externalHandoffMember], &work) != nil || !gitObjectID.MatchString(work.HeadTree) {
+		!ExternalVerifier(m.Lane) || Validate(m.Lane) != nil || json.Unmarshal(parent.Members[externalHandoffMember], &work) != nil ||
+		!gitObjectID.MatchString(work.HeadTree) {
 		return Settlement{}, fmt.Errorf("capsule is not pending external verification")
 	}
-	if v.BaseSHA != m.BaseSHA {
+	if res.BaseSHA != m.BaseSHA {
 		return Settlement{}, fmt.Errorf("verdicts.json: base_sha does not match pending capsule")
 	}
 	res.HeadTree = work.HeadTree

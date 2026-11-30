@@ -673,7 +673,6 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		if err != nil || !gitObjectID.MatchString(headTree) {
 			return nil, fmt.Errorf("runner %s: cannot record builder head tree", runner.Name())
 		}
-		verdicts = []capsule.Verdict{}
 		handoff, _ = json.Marshal(externalWork{HeadTree: headTree, Brief: spec.Brief})
 		spec.Tags = append(append([]string{}, spec.Tags...), pendingExternal)
 	}
@@ -727,7 +726,7 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	}
 	sealer := capsule.NewSealer(dir)
 	body := len(rec.events)
-	vjson, _ := json.MarshalIndent(verdicts, "", "  ")
+	vjson, _ := json.MarshalIndent(append([]capsule.Verdict{}, verdicts...), "", "  ")
 	for _, m := range []struct {
 		name string
 		data []byte

@@ -133,27 +133,9 @@ context_policy ∈ { none, push, push+pull }
   takes no snapshots, and issues `delete --yes` for the returned sandbox ID even on cancellation. Local worktrees cannot enforce those bindings or restrict the network. A
   nested agent verifier is terminal and shares the builder's sandbox so it can judge the resulting tree,
   except for an external verifier.
-- **[M4-4] External cross-family verification.** A nested verifier can set `runner: external` or
-  `harness: external`. It is terminal, provisions no sandbox, and requires `cross_family: true` and explicit,
-  different `model_family` values for builder and verifier. `chimera lane` and `chimera run` use the configured
-  builder runner. After a successful builder, Ring-0 check, and teardown, the run stores the builder Capsule
-  tagged `verifier:pending_external` and exits 3 with a JSON handoff. It contains the base commit, post-image
-  Git tree, verifier config, brief, Capsule address, and exact settle command. `--apply` does not apply pending
-  work. Bench matrices do not accept external verifiers.
-- The coordinator fetches the Capsule and reviews the diff applied at its exact base. It submits
-  `chimera lane settle --capsule <address> --verdicts <file>` with a JSON report
-  `{capsule, base_sha, verdicts:[{id, criterion, pass, evidence}]}`. Both bindings must match the verified
-  pending Capsule. The report must contain at least one criterion; every row has a unique nonblank ID, a
-  nonblank criterion and evidence string, and an explicit boolean decision. The operator is responsible for
-  running the declared independent verifier; the handoff does not authenticate a model or attest its identity.
-- Settlement scans the report and seals a new `verifier:settled_external` Capsule containing the original
-  evidence, verdicts, and the bound report under `proof/external-verdict.json`. It indexes the new address in
-  the local Ledger without modifying the pending parent or any Git history. Replaying identical verdicts
-  returns the same address; differing reports remain independently addressable. The result exits 0 if all rows
-  pass, 1 if any fail or a gate refuses. `POST /v1/lane/settle` is the same command via HTTP.
 - Fallbacks replace top-level fields in order, each on a fresh checkout. A harness signals retry on
-  quota (exit 75) or refusal (exit 77), even if tearing down that attempt also reports an error.
-  The Capsule records the effective attempt.
+  quota (exit 75) or refusal (exit 77), even if tearing down that attempt also reports an error. A plan that
+  can hand off to an external verifier stops instead if teardown fails. The Capsule records the effective attempt.
 - `chimera bench --matrix <file>` freezes fixtures `(repo, base_sha, task_brief, verifier)` and fans out `K`
   identical-start lanes over the cross product of any LaneConfig axes. Every lane is a tagged Capsule
   (`bench:<id>`, `cell:<hash>`, `k:<n>`). Supply a verifier on the lane or fixture, not both.
@@ -168,6 +150,24 @@ context_policy ∈ { none, push, push+pull }
   adapter. Boat runs with its own CLI home; optional scoped `BOAT_API_URL` and `BOAT_ORG` select its endpoint
   and wallet. Configure distinct backing stores, forges and Boat environments for independent tenants.
   Profiles route trusted automation, not untrusted callers.
+- **[M4-4] External cross-family verification.** A nested verifier can set `runner: external` or
+  `harness: external`. It is terminal, provisions no sandbox, and requires `cross_family: true` and explicit,
+  different `model_family` values for builder and verifier. `chimera lane` and `chimera run` use the configured
+  builder runner. After a successful builder, Ring-0 check, and teardown, the run stores the builder Capsule
+  tagged `verifier:pending_external` and exits 3 with a JSON handoff. It contains the base commit, post-image
+  Git tree, verifier config, brief, Capsule address, and exact settle command. `--apply` does not apply pending
+  work. Bench matrices do not accept external verifiers.
+- The coordinator fetches the Capsule and reviews the diff applied at its exact base. It submits
+  `chimera lane settle --capsule <address> --verdicts <file>` with a JSON report
+  `{capsule, base_sha, verdicts:[{id, criterion, pass, evidence}]}`. Both bindings must match the verified
+  pending Capsule. The report must contain at least one criterion; every row has a unique nonblank ID, a
+  nonblank criterion and evidence string, and an explicit boolean decision. Reports are limited to 1 MiB. The operator is responsible for
+  running the declared independent verifier; the handoff does not authenticate a model or attest its identity.
+- Settlement scans the report and seals a new `verifier:settled_external` Capsule containing the original
+  evidence, verdicts, and the bound report under `proof/external-verdict.json`. It indexes the new address in
+  the local Ledger without modifying the pending parent or any Git history. Replaying identical verdicts
+  returns the same address; differing reports remain independently addressable. The result exits 0 if all rows
+  pass, 1 if any fail or a gate refuses. `POST /v1/lane/settle` is the same command via HTTP.
 - **Experiment Corpus.** The set of all Capsules is the corpus. It is append-only and populated by ordinary work
   and controlled experiments alike; there is no separate eval store.
 - **Cost** is computed from harness-reported token usage and the price table in config. If usage is not
