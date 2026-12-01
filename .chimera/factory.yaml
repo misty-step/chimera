@@ -1,0 +1,20 @@
+version: 1
+extends: misty-step-standard-v1
+repo: misty-step/chimera
+domain: business
+surfaces:
+  health: http://127.0.0.1:8787/healthz
+  public_site:
+    visibility: public
+    url: https://chimera.mistystep.io
+    releases_path: /releases
+  verification:
+    test: ["go", "test", "-race", "./..."]
+    vet: ["go", "vet", "./..."]
+overrides:
+  loops:
+    release_on_intent:
+      enabled: true
+      semver_major: 0
+    verification_formal:
+      enabled: true
