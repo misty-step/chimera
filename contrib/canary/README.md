@@ -13,12 +13,15 @@ alerts, and exits `1`. It is optional operator tooling; nothing in the `chimera`
 
 ## What it checks
 
-It runs:
+It runs, from `--workdir` / `CHIMERA_CANARY_WORKDIR` (or the current directory when unset):
 
 ```sh
 chimera --config <config> --profile <profile> lane --lane <lane> --intent folio \
   --repo <repo> --brief <brief> --json
 ```
+
+`chimera lane` refuses to run outside a Git work tree, so the working directory **must** be a Git worktree (any
+checkout of the repository the lane targets). A configured workdir that is missing or not a directory fails closed.
 
 The run passes only if `chimera` exits `0` and its last JSON object has `pass: true`, a `capsule` matching
 `sha256:<64 hex>`, no `error`, and (when present) `lane.harness == "agy"`. A spawn error, a non-zero exit, missing
@@ -41,7 +44,9 @@ On failure, in addition:
   <message>` with a 15 s timeout.
 
 Alert channels are independent: a broken inbox or an unreachable board never suppresses the other channel or the
-exit code `1`.
+exit code `1`. A status file that cannot be written (unwritable directory, path is a directory, …) is itself a
+failure: the run records `statusWriteError`, marks `ok: false`, still raises every configured alert, still prints
+the `--json` record (with `statusWriteError`) on stdout, and exits `1`.
 
 ## Configuration
 
@@ -60,6 +65,7 @@ over the default. Empty variables count as unset. Paths may start with `~/`.
 | `--board-channel` | `CHIMERA_CANARY_BOARD_CHANNEL` | `ops` |
 | `--chimera-bin` | `CHIMERA_CANARY_BIN` | `chimera` (from `PATH`) |
 | `--brief` | `CHIMERA_CANARY_BRIEF` | read-only `git rev-parse --short HEAD` brief |
+| `--workdir` | `CHIMERA_CANARY_WORKDIR` | unset: the current directory; must be a Git worktree |
 
 Other flags: `--json` prints the status record on stdout; `--dry-run` skips `chimera` and records a pass;
 `--mock-fail [--mock-error MSG]` records a failure and fires every configured alert. Exit codes: `0` pass, `1`
@@ -77,15 +83,21 @@ The service reads two environment files:
 
 - `~/.config/chimera/chimera.env` (**required**): the environment `chimera` itself needs to run the lane — the
   same values you export in an interactive shell. The service will not start without it.
-- `~/.config/chimera/canary.env` (optional): host-specific `CHIMERA_CANARY_*` overrides, for example:
+- `~/.config/chimera/canary.env` (optional file, but it must set `CHIMERA_CANARY_WORKDIR`): host-specific
+  `CHIMERA_CANARY_*` overrides, for example:
 
 ```sh
+CHIMERA_CANARY_WORKDIR=/home/you/src/example   # required: a Git worktree; the unit's default cwd (~) is not one
 CHIMERA_CANARY_PROFILE=default
 CHIMERA_CANARY_REPO=acme/example
 CHIMERA_CANARY_INBOX_FILE=/home/you/.local/share/chimera/wake-inbox.jsonl
 # CHIMERA_CANARY_BOARD_CLI=/path/to/board/cli.mjs
 # CHIMERA_CANARY_BOARD_CHANNEL=ops
 ```
+
+The unit does not set `WorkingDirectory=`, so without `CHIMERA_CANARY_WORKDIR` the canary runs from the home
+directory and every run fails with `run inside a git work tree`. Alternatively, set `WorkingDirectory=` to a Git
+worktree in a drop-in (`systemctl --user edit chimera-agy-canary.service`).
 
 Keep both files `0600`; they never belong in a repository. systemd does not expand `~` or `%h` inside environment
 files, but the canary expands a leading `~/` itself.

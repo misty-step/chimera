@@ -1,7 +1,18 @@
 // Run: node --test contrib/canary/chimera-agy-canary.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -38,6 +49,7 @@ function sandbox(t, prefix) {
     inboxFile: join(dir, 'state', 'wake-inbox.jsonl'),
     boardArgsFile: join(dir, 'board-args.json'),
     argsFile: join(dir, 'chimera-args.txt'),
+    cwdFile: join(dir, 'chimera-cwd.txt'),
   };
 }
 
@@ -45,6 +57,7 @@ function fakeChimera(box, { stdout, exitCode = 0 }) {
   const bin = join(box.dir, 'chimera');
   writeFileSync(bin, `#!/bin/sh
 printf '%s\\n' "$@" > ${JSON.stringify(box.argsFile)}
+pwd -P > ${JSON.stringify(box.cwdFile)}
 cat <<'CHIMERA_EOF'
 ${stdout}
 CHIMERA_EOF
@@ -61,10 +74,11 @@ writeFileSync(${JSON.stringify(box.boardArgsFile)}, JSON.stringify(process.argv.
   return cli;
 }
 
-function runCli(box, args, env = {}) {
+function runCli(box, args, env = {}, cwd = undefined) {
   return spawnSync(process.execPath, [canaryScript, ...args], {
     encoding: 'utf8',
     env: cleanEnv({ HOME: box.home, ...env }),
+    cwd,
   });
 }
 
@@ -138,6 +152,7 @@ test('resolveSettings: defaults, CHIMERA_CANARY_* env fallback, and CLI-over-env
     statusFile: '/home/user/.local/share/chimera/agy-canary.json',
     inboxFile: null,
     boardCli: null,
+    workdir: null,
   });
   assert.deepEqual(defaultPaths(home), {
     config: defaults.config,
@@ -155,6 +170,7 @@ test('resolveSettings: defaults, CHIMERA_CANARY_* env fallback, and CLI-over-env
     CHIMERA_CANARY_BOARD_CHANNEL: 'alerts',
     CHIMERA_CANARY_BIN: '/opt/chimera/bin/chimera',
     CHIMERA_CANARY_BRIEF: 'env brief',
+    CHIMERA_CANARY_WORKDIR: '~/src/example',
   };
   const fromEnv = resolveSettings({}, env, home);
   assert.deepEqual(fromEnv, {
@@ -168,6 +184,7 @@ test('resolveSettings: defaults, CHIMERA_CANARY_* env fallback, and CLI-over-env
     statusFile: '/var/tmp/env-status.json',
     inboxFile: '/home/user/env/inbox.jsonl',
     boardCli: '/opt/board/cli.mjs',
+    workdir: '/home/user/src/example',
   });
   assert.deepEqual(buildChimeraArgs(fromEnv.config, fromEnv), [
     '--config', '/home/user/env/chimera.yaml',
@@ -185,6 +202,7 @@ test('resolveSettings: defaults, CHIMERA_CANARY_* env fallback, and CLI-over-env
   assert.equal(cliWins.repo, 'acme/cli-repo');
   assert.equal(cliWins.boardChannel, 'cli-chan');
   assert.equal(cliWins.lane, 'env-lane', 'unset CLI options still fall back to env');
+  assert.equal(resolveSettings({ workdir: '/srv/flag-tree' }, env, home).workdir, '/srv/flag-tree');
 
   const blankEnv = resolveSettings({}, { CHIMERA_CANARY_PROFILE: '', CHIMERA_CANARY_INBOX_FILE: '' }, home);
   assert.equal(blankEnv.profile, 'default', 'blank env values do not erase defaults');
@@ -278,6 +296,48 @@ test('CHIMERA_CANARY_* env configures the run and CLI flags override env', (t) =
     readFileSync(box.argsFile, 'utf8').trim().split('\n'),
     buildChimeraArgs(envConfig, { profile: 'from-env', lane: 'agy-from-env', repo: 'acme/from-flag', brief: 'env brief' }),
   );
+});
+
+test('--workdir and CHIMERA_CANARY_WORKDIR set the cwd of the spawned chimera process', (t) => {
+  const box = sandbox(t, 'workdir');
+  const bin = fakeChimera(box, { stdout: JSON.stringify({ pass: true, capsule: VALID_CAPSULE }) });
+  const launchDir = join(box.dir, 'launch');
+  const flagTree = join(box.dir, 'flag-worktree');
+  const envTree = join(box.home, 'env-worktree');
+  for (const dir of [launchDir, flagTree, envTree]) mkdirSync(dir, { recursive: true });
+  const spawnedCwd = () => readFileSync(box.cwdFile, 'utf8').trim();
+  const common = ['--json', '--chimera-bin', bin, '--status-file', box.statusFile];
+
+  // Unset: chimera inherits the canary's own working directory.
+  let proc = runCli(box, common, {}, launchDir);
+  assert.equal(proc.status, 0, proc.stderr);
+  assert.equal(spawnedCwd(), realpathSync(launchDir));
+
+  // --workdir sets the cwd.
+  rmSync(box.cwdFile);
+  proc = runCli(box, [...common, '--workdir', flagTree], {}, launchDir);
+  assert.equal(proc.status, 0, proc.stderr);
+  assert.equal(spawnedCwd(), realpathSync(flagTree));
+
+  // CHIMERA_CANARY_WORKDIR sets the cwd, with a leading ~/ expanded against HOME.
+  rmSync(box.cwdFile);
+  proc = runCli(box, common, { CHIMERA_CANARY_WORKDIR: '~/env-worktree' }, launchDir);
+  assert.equal(proc.status, 0, proc.stderr);
+  assert.equal(spawnedCwd(), realpathSync(envTree));
+
+  // The flag wins over the variable.
+  rmSync(box.cwdFile);
+  proc = runCli(box, [...common, '--workdir', flagTree], { CHIMERA_CANARY_WORKDIR: envTree }, launchDir);
+  assert.equal(proc.status, 0, proc.stderr);
+  assert.equal(spawnedCwd(), realpathSync(flagTree));
+
+  // A missing workdir fails closed without spawning chimera.
+  rmSync(box.cwdFile);
+  proc = runCli(box, [...common, '--inbox-file', box.inboxFile, '--workdir', join(box.dir, 'missing')], {}, launchDir);
+  assert.equal(proc.status, 1);
+  assert.match(JSON.parse(proc.stdout.trim()).error, /chimera workdir unusable: ENOENT/);
+  assert.ok(!existsSync(box.cwdFile), 'chimera must not run from an unusable workdir');
+  assert.equal(pendingInbox(box.inboxFile).length, 1);
 });
 
 test('fails closed on exit-0 output that is not an unambiguous agy pass', (t) => {
@@ -464,6 +524,42 @@ test('an unusable wake inbox still posts the board alert and exits 1', (t) => {
   assert.equal(readFileSync(target, 'utf8'), '', 'O_NOFOLLOW refuses to write through a symlink');
 });
 
+test('an unwritable status file still alerts, prints JSON, and exits 1', (t) => {
+  for (const mode of [['--dry-run'], ['--mock-fail', '--mock-error', 'agy quota exhausted']]) {
+    const box = sandbox(t, 'status-dir');
+    const board = recordingBoard(box);
+    mkdirSync(box.statusFile, { recursive: true }); // the status path is a directory
+    const proc = runCli(box, [
+      ...mode,
+      '--json',
+      '--status-file', box.statusFile,
+      '--inbox-file', box.inboxFile,
+      '--board-cli', board,
+    ]);
+
+    assert.equal(proc.status, 1, `expected exit 1 for ${mode[0]}`);
+    const printed = JSON.parse(proc.stdout.trim());
+    assert.equal(printed.ok, false);
+    assert.match(printed.statusWriteError, /^status file write failed: E[A-Z]+$/);
+    assert.match(printed.error, /status file write failed/);
+    if (mode[0] === '--mock-fail') assert.match(printed.error, /^agy quota exhausted; status file write failed/);
+    assert.match(proc.stderr, /chimera-agy-canary: status file write failed/);
+    assert.ok(statSync(box.statusFile).isDirectory(), 'status directory left in place');
+    assert.deepEqual(
+      readdirSync(join(box.dir, 'state')).filter((name) => name.endsWith('.tmp')),
+      [],
+      'temporary status file cleaned up',
+    );
+
+    const alerts = pendingInbox(box.inboxFile);
+    assert.equal(alerts.length, 1, 'wake-inbox alert still written');
+    assert.equal(alerts[0].error, printed.error);
+    assert.equal(alerts[0].ts, printed.ts);
+    const boardArgs = JSON.parse(readFileSync(box.boardArgsFile, 'utf8'));
+    assert.equal(boardArgs.at(-1), alerts[0].message, 'board alert still posted');
+  }
+});
+
 test('runCanary is usable as a library with an injected env', (t) => {
   const box = sandbox(t, 'library');
   const result = runCanary({
@@ -504,6 +600,8 @@ test('service unit declares the documented oneshot contract', () => {
   ]) {
     assert.ok(service.split('\n').includes(line), `service is missing ${line}`);
   }
+  assert.ok(!/^WorkingDirectory=%h$/m.test(service), 'the home directory is not a Git work tree');
+  assert.match(service, /CHIMERA_CANARY_WORKDIR/, 'service documents the Git worktree setting');
 });
 
 test('timer unit fires every 6 hours at :15 UTC and catches up missed runs', () => {

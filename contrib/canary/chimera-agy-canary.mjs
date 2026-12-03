@@ -19,6 +19,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -52,6 +53,7 @@ export const ENV_VARS = Object.freeze({
   boardChannel: 'CHIMERA_CANARY_BOARD_CHANNEL',
   chimeraBin: 'CHIMERA_CANARY_BIN',
   brief: 'CHIMERA_CANARY_BRIEF',
+  workdir: 'CHIMERA_CANARY_WORKDIR',
 });
 
 const CHIMERA_TIMEOUT_MS = 14 * 60 * 1000;
@@ -99,6 +101,8 @@ export function resolveSettings(options = {}, env = process.env, home = homedir(
     statusFile: resolvePath(pick('statusFile') ?? defaults.statusFile, home),
     inboxFile: resolvePath(pick('inboxFile'), home),
     boardCli: resolvePath(pick('boardCli'), home),
+    // `chimera lane` must run inside a Git work tree; unset means the current directory.
+    workdir: resolvePath(pick('workdir'), home),
   };
 }
 
@@ -214,6 +218,18 @@ export function evaluateChimeraResult(proc) {
     };
   }
   return { ok: true, capsule: validCapsule, error: null };
+}
+
+// A configured workdir that is missing or not a directory fails closed with a clear
+// error instead of an ambiguous spawn ENOENT.
+function checkWorkdir(workdir) {
+  if (!workdir) return null;
+  try {
+    if (statSync(workdir).isDirectory()) return null;
+    return 'chimera workdir is not a directory';
+  } catch (error) {
+    return sanitizeOneLine(`chimera workdir unusable: ${error.code || error.message}`);
+  }
 }
 
 function writeStatusAtomic(statusFile, record) {
@@ -348,13 +364,19 @@ export function runCanary(options = {}) {
   } else if (dryRun) {
     outcome = { ok: true, capsule: 'dry-run', error: null };
   } else {
-    const proc = spawnSync(settings.chimeraBin, buildChimeraArgs(settings.config, settings), {
-      encoding: 'utf8',
-      timeout: options.timeoutMs ?? CHIMERA_TIMEOUT_MS,
-      killSignal: 'SIGKILL',
-      env,
-    });
-    outcome = evaluateChimeraResult(proc);
+    const workdirError = checkWorkdir(settings.workdir);
+    if (workdirError) {
+      outcome = { ok: false, capsule: null, error: workdirError };
+    } else {
+      const proc = spawnSync(settings.chimeraBin, buildChimeraArgs(settings.config, settings), {
+        encoding: 'utf8',
+        timeout: options.timeoutMs ?? CHIMERA_TIMEOUT_MS,
+        killSignal: 'SIGKILL',
+        env,
+        ...(settings.workdir ? { cwd: settings.workdir } : {}),
+      });
+      outcome = evaluateChimeraResult(proc);
+    }
   }
 
   const status = {
@@ -364,7 +386,16 @@ export function runCanary(options = {}) {
     durationMs: Math.max(0, Date.now() - startedAt),
     error: outcome.error,
   };
-  writeStatusAtomic(settings.statusFile, status);
+  // A status record that cannot be persisted is itself a failure: record why, then keep
+  // going so the alerts, the JSON output, and exit 1 still happen.
+  let statusWriteError = null;
+  try {
+    writeStatusAtomic(settings.statusFile, status);
+  } catch (error) {
+    statusWriteError = sanitizeOneLine(`status file write failed: ${error.code || error.message}`);
+    status.ok = false;
+    status.error = status.error ? sanitizeOneLine(`${status.error}; ${statusWriteError}`) : statusWriteError;
+  }
 
   let wakeAlert = null;
   let wakeAlertError = null;
@@ -387,6 +418,7 @@ export function runCanary(options = {}) {
     status,
     settings,
     statusFile: settings.statusFile,
+    statusWriteError,
     inboxFile: settings.inboxFile,
     wakeAlert,
     wakeAlertError,
@@ -396,7 +428,8 @@ export function runCanary(options = {}) {
 
 const USAGE = `usage: chimera-agy-canary [--json] [--dry-run] [--mock-fail [--mock-error MSG]]
   [--profile NAME] [--lane NAME] [--repo OWNER/NAME] [--config PATH] [--chimera-bin PATH]
-  [--brief TEXT] [--status-file PATH] [--inbox-file PATH] [--board-cli PATH] [--board-channel NAME]
+  [--brief TEXT] [--workdir PATH] [--status-file PATH] [--inbox-file PATH] [--board-cli PATH]
+  [--board-channel NAME]
 Every value flag falls back to a CHIMERA_CANARY_* environment variable; see README.md.
 `;
 
@@ -423,6 +456,7 @@ export function main(argv, { stdout = process.stdout, stderr = process.stderr, e
         'board-channel': { type: 'string' },
         'chimera-bin': { type: 'string' },
         brief: { type: 'string' },
+        workdir: { type: 'string' },
       },
     }));
   } catch (err) {
@@ -449,14 +483,19 @@ export function main(argv, { stdout = process.stdout, stderr = process.stderr, e
     boardChannel: values['board-channel'],
     chimeraBin: values['chimera-bin'],
     brief: values.brief,
+    workdir: values.workdir,
   });
 
+  if (result.statusWriteError) stderr.write(`chimera-agy-canary: ${result.statusWriteError}\n`);
   if (result.wakeAlertError) stderr.write(`chimera-agy-canary: wake-inbox alert failed: ${result.wakeAlertError}\n`);
   if (result.boardAlert && !result.boardAlert.ok) {
     stderr.write(`chimera-agy-canary: board alert failed: ${result.boardAlert.error}\n`);
   }
   if (values.json) {
-    stdout.write(`${JSON.stringify(result.status)}\n`);
+    const record = result.statusWriteError
+      ? { ...result.status, statusWriteError: result.statusWriteError }
+      : result.status;
+    stdout.write(`${JSON.stringify(record)}\n`);
   } else if (result.status.ok) {
     stdout.write(`AGY_CANARY_OK capsule=${result.status.capsule ?? 'none'} durationMs=${result.status.durationMs}\n`);
   } else {
