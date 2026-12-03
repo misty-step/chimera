@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Chimera daily reflection at 08:30 UTC
+
+[Timer]
+OnCalendar=*-*-* 08:30:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

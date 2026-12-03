@@ -1,0 +1,16 @@
+[Unit]
+Description=Chimera daily reflection (mine evidence, write lessons and proposals)
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=app.slice
+UMask=0077
+TimeoutStartSec=30min
+# Host-specific CHIMERA_REFLECT_* settings (source paths, out-dir, queue). Optional: with no
+# file the run still writes an empty-signal reflection under ~/reflections.
+EnvironmentFile=-%h/.config/chimera/reflect.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Queue-only by default. Dispatch happens only if reflect.env sets CHIMERA_REFLECT_DISPATCH=1
+# together with CHIMERA_REFLECT_DISPATCH_CMD.
+ExecStart=/usr/bin/env node %h/.local/bin/chimera-reflect
