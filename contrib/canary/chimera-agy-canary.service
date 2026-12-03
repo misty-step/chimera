@@ -1,0 +1,15 @@
+[Unit]
+Description=Chimera Antigravity (agy) loud canary check
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=app.slice
+WorkingDirectory=%h
+UMask=0077
+TimeoutStartSec=15min
+# Shared Chimera environment (required) and optional host-specific CHIMERA_CANARY_* overrides.
+EnvironmentFile=%h/.config/chimera/chimera.env
+EnvironmentFile=-%h/.config/chimera/canary.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node %h/.local/bin/chimera-agy-canary --json
