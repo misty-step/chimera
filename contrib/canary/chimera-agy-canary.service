@@ -1,0 +1,17 @@
+[Unit]
+Description=Chimera Antigravity (agy) loud canary check
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=app.slice
+UMask=0077
+TimeoutStartSec=15min
+# `chimera lane` must run inside a Git work tree. The home directory is not one, so set
+# CHIMERA_CANARY_WORKDIR=/path/to/a/git/worktree in canary.env (the canary passes it as the
+# chimera process cwd), or override WorkingDirectory= in a drop-in.
+# Shared Chimera environment (required) and optional host-specific CHIMERA_CANARY_* overrides.
+EnvironmentFile=%h/.config/chimera/chimera.env
+EnvironmentFile=-%h/.config/chimera/canary.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node %h/.local/bin/chimera-agy-canary --json
