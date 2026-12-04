@@ -61,6 +61,9 @@ type flagSpec struct {
 	Arg   string // value placeholder; "" for boolean flags
 	Multi bool   // may repeat; values join with ","
 	Help  string
+	// Inline marks a boolean flag documented in its companion's help row
+	// instead of its own, to keep a page within 24 lines (JSON lists it).
+	Inline bool
 }
 
 type command struct {

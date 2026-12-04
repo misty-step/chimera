@@ -51,6 +51,10 @@ type Workspace interface {
 	Diff(ctx context.Context) ([]byte, error)
 	// HeadTree returns the post-image tree ID from the private index built by Diff.
 	HeadTree(ctx context.Context) (string, error)
+	// Proof streams OutDir/proof to consume as a tar archive whose entries
+	// are under proof/; with no proof directory the stream is empty. The
+	// transfer is not subject to the command output cap.
+	Proof(ctx context.Context, consume func(io.Reader) error) error
 	Teardown(ctx context.Context) error
 }
 
@@ -255,7 +259,11 @@ func (w *localWS) HeadTree(ctx context.Context) (string, error) {
 }
 
 func (w *localWS) Teardown(ctx context.Context) error {
-	_, err := gitx.Run(ctx, w.repoDir, "worktree", "remove", "--force", w.tree)
+	var err error
+	if w.repoDir != "" {
+		// A worktree-free lane has a private clone and no worktree to remove.
+		_, err = gitx.Run(ctx, w.repoDir, "worktree", "remove", "--force", w.tree)
+	}
 	// Ring-0 files were made read-only; make the scratch tree removable.
 	filepath.WalkDir(w.root, func(p string, d fs.DirEntry, werr error) error {
 		if werr == nil && d.IsDir() {
@@ -266,7 +274,9 @@ func (w *localWS) Teardown(ctx context.Context) error {
 	if rerr := os.RemoveAll(w.root); err == nil && rerr != nil {
 		err = fmt.Errorf("cannot remove lane directory")
 	}
-	gitx.Run(ctx, w.repoDir, "worktree", "prune")
+	if w.repoDir != "" {
+		gitx.Run(ctx, w.repoDir, "worktree", "prune")
+	}
 	return err
 }
 
@@ -298,7 +308,13 @@ type boatWS struct {
 }
 
 // Provision creates a sandbox and seeds it with the tree at baseSHA.
-func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (_ Workspace, err error) {
+func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (Workspace, error) {
+	return b.provision(ctx, func(ws *boatWS) error { return ws.uploadTree(ctx, repoDir, baseSHA) })
+}
+
+// provision creates a sandbox, lets fill write the base tree into
+// chimera-lane/tree, and seeds the checkout from it.
+func (b Boat) provision(ctx context.Context, fill func(*boatWS) error) (_ Workspace, err error) {
 	s := capsule.Sandbox{}
 	if b.sandbox != nil {
 		s = *b.sandbox
@@ -363,7 +379,7 @@ func (b Boat) Provision(ctx context.Context, repoDir, baseSHA string) (_ Workspa
 	}
 	lines := strings.Split(strings.TrimSpace(string(home.Stdout)), "\n")
 	ws.home = strings.TrimSpace(lines[len(lines)-1])
-	if err := ws.uploadTree(ctx, repoDir, baseSHA); err != nil {
+	if err := fill(ws); err != nil {
 		return nil, err
 	}
 	seed := "cd " + boatRoot + "/tree && git init -q && git add -A && " +

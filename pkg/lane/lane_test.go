@@ -367,11 +367,14 @@ case "$cmd" in
     case "$1" in
       'umask 077 && mkdir -p chimera-lane/tree'*) stage=ssh ;;
       'tar -xzf - -C '*) stage=archive ;;
+      'umask 077 && cd chimera-lane && rm -rf src'*) stage=clone ;;
+      'cd chimera-lane/out && '*) stage=proof ;;
       *'git init -q'*) stage=seed ;;
       'umask 077 && '*'cat > '*) stage=put ;;
       *) stage=exec ;;
     esac
     echo "$stage" >> "$FAKE_BOAT_ROOT/stages.log"
+    printf '%s\n' "$*" >> "$FAKE_BOAT_ROOT/scripts.log"
     if test "${FAKE_BOAT_FAIL:-}" = "$stage"; then
       echo 'fixture diagnostic: do not surface' >&2
       exit 1

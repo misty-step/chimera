@@ -58,9 +58,11 @@ func commandRows(filter func(*command) bool) [][2]string {
 }
 
 func flagRows(fs []flagSpec) [][2]string {
-	rows := make([][2]string, len(fs))
-	for i, f := range fs {
-		rows[i] = [2]string{flagLabel(f), f.Help}
+	rows := make([][2]string, 0, len(fs))
+	for _, f := range fs {
+		if !f.Inline {
+			rows = append(rows, [2]string{flagLabel(f), f.Help})
+		}
 	}
 	return rows
 }

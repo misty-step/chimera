@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	runFlags     = []flagSpec{flagIntent, flagLane, flagLaneFile, flagLaneJSON, flagVerifier, flagBrief, flagBase, flagRepo, flagApply, flagMessage, flagJSON}
+	runFlags     = []flagSpec{flagIntent, flagLane, flagLaneFile, flagLaneJSON, flagVerifier, flagBrief, flagBase, flagRunRepo, flagRemote, flagApply, flagMessage, flagJSON}
 	flagLaneFile = flagSpec{Long: "lane-file", Arg: "path", Help: "declarative lane config (JSON or YAML)"}
 	flagLaneJSON = flagSpec{Long: "lane-json", Arg: "json", Help: "inline declarative lane config"}
 	flagLane     = flagSpec{Long: "lane", Arg: "name", Help: "lane from the config's lanes"}
@@ -102,7 +102,10 @@ func (c *ctx) laneDeps(cfg *config.Config, store objstore.Store, root, repo stri
 				return ""
 			}
 			defer l.Close()
-			fresh, _ := ledger.NewFreshness(ctx, cell.Fixture.RepoDir)
+			var fresh *ledger.Freshness
+			if cell.Fixture.RepoDir != "" { // a worktree-free lane has no tree to judge freshness by
+				fresh, _ = ledger.NewFreshness(ctx, cell.Fixture.RepoDir)
+			}
 			sc, err := l.Preflight(ctx, cell.Fixture.Repo, []string{"."}, "", fresh)
 			if err != nil {
 				return ""
@@ -164,6 +167,11 @@ type runResult struct {
 	Verdicts   []capsule.Verdict  `json:"verdicts"`
 	Trailers   map[string]string  `json:"trailers"`
 	Commit     string             `json:"commit"` // "" unless --apply committed
+	// Source is "local" (provisioned from the checkout) or "remote" (cloned
+	// from the forge at base_sha, with no local checkout).
+	Source    string       `json:"source"`
+	ProofURIs []string     `json:"proof_uris"`
+	Proof     []proofEntry `json:"proof"`
 }
 
 func runRun(c *ctx) error {
@@ -180,15 +188,34 @@ func runRun(c *ctx) error {
 	}
 	root, err := gitx.Toplevel(c, c.inv.Dir)
 	if err != nil {
-		return failed("repository", err, "run inside a git work tree")
+		root = ""
+	}
+	remote, repo, err := c.laneRemote(cfg, root)
+	if err != nil {
+		return err
 	}
 	baseRev := c.flags["base"]
-	if baseRev == "" {
-		baseRev = "HEAD"
-	}
-	base, err := gitx.RevParse(c, root, baseRev+"^{commit}")
-	if err != nil {
-		return usageErr("--base", err.Error(), "nothing ran")
+	var base string
+	if remote != nil {
+		// Worktree-free: nothing local is read. The base is resolved on the
+		// forge and the runner fetches exactly that commit.
+		root = ""
+		switch {
+		case c.flags["intent"] == "folio":
+			return usageErr("--intent", "folio needs a local checkout; pass folio:<64 hex> or task:<64 hex>", "nothing ran")
+		case c.flags["apply"] == "true":
+			return usageErr("--apply", "needs a local checkout", "nothing ran")
+		}
+		if base, err = lane.ResolveRemoteBase(c, *remote, baseRev); err != nil {
+			return failed("--base", err, "nothing ran")
+		}
+	} else {
+		if baseRev == "" {
+			baseRev = "HEAD"
+		}
+		if base, err = gitx.RevParse(c, root, baseRev+"^{commit}"); err != nil {
+			return usageErr("--base", err.Error(), "nothing ran")
+		}
 	}
 	intent := c.flags["intent"]
 	if intent == "folio" {
@@ -204,7 +231,6 @@ func runRun(c *ctx) error {
 	if err != nil {
 		return err
 	}
-	repo := c.repoName(cfg, root)
 	deps, err := c.laneDeps(cfg, store, root, repo)
 	if err != nil {
 		return err
@@ -212,7 +238,7 @@ func runRun(c *ctx) error {
 	if len(deps.Gate.ScanText("lane", name)) != 0 {
 		return failed("lane", fmt.Errorf("secret gate refused the lane name"), "nothing ran")
 	}
-	f := lane.Fixture{Name: name, Repo: repo, RepoDir: root, BaseSHA: base, Brief: c.flags["brief"], Intent: intent}
+	f := lane.Fixture{Name: name, Repo: repo, RepoDir: root, Remote: remote, BaseSHA: base, Brief: c.flags["brief"], Intent: intent}
 	if lc.Verifier == nil {
 		verifierName := c.flags["verifier"]
 		if verifierName == "" {
@@ -247,7 +273,11 @@ func runRun(c *ctx) error {
 	}
 	res := runResult{Schema: "chimera.run/v1", Capsule: lr.Capsule, Intent: intent, Checkpoint: lr.Checkpoint, Repo: repo, BaseSHA: base,
 		Tree: lr.Tree, Lane: lr.EffectiveLane, WallMS: lr.WallMS, Timing: lr.Timing, Scope: lr.Scope, CostUSD: lr.CostUSD, Pass: lr.Pass, Verdicts: lr.Verdicts,
-		Trailers: map[string]string{gitx.TrailerIntent: intent, gitx.TrailerCapsule: lr.Capsule}}
+		Trailers: map[string]string{gitx.TrailerIntent: intent, gitx.TrailerCapsule: lr.Capsule}, Source: "local"}
+	if remote != nil {
+		res.Source = "remote"
+	}
+	res.Proof, res.ProofURIs = proofURIs(cfg, lr.Capsule, lr.Proof)
 
 	var applyErr error
 	if c.flags["apply"] == "true" && lr.Pass {
@@ -280,6 +310,9 @@ func runRun(c *ctx) error {
 		}
 		if lr.Timing != nil {
 			rows = append(rows, []string{"TIMING", timingLine(*lr.Timing)})
+		}
+		if len(res.Proof) > 0 {
+			rows = append(rows, []string{"PROOF", fmt.Sprintf("%d files", len(res.Proof))})
 		}
 		if res.Commit != "" {
 			rows = append(rows, []string{"COMMIT", abbrev(res.Commit)})

@@ -134,6 +134,7 @@ func prepareAgent(ctx context.Context, ws Workspace, spec Spec, lc capsule.LaneC
 	v.SystemPromptFile = ws.OutDir() + "/" + prefix + "system.md"
 	v.MCPConfigFile = ws.OutDir() + "/" + prefix + "mcp.json"
 	v.SkillsDir = ws.OutDir() + "/" + prefix + "skills"
+	v.ProofDir = ws.OutDir() + "/" + ProofDir
 	mcps, err := capsule.Canonical(append([]capsule.MCP{}, lc.MCPs...))
 	if err != nil {
 		return v, nil, "", err
@@ -168,7 +169,7 @@ func prepareAgent(ctx context.Context, ws Workspace, spec Spec, lc capsule.LaneC
 		"CHIMERA_OUT=" + ws.OutDir(), "CHIMERA_PROMPT_FILE=" + v.PromptFile, "CHIMERA_LANE_FILE=" + v.LaneFile,
 		"CHIMERA_INTENT=" + v.Intent, "CHIMERA_CHECKPOINT=" + checkpoint, "CHIMERA_MODEL=" + v.Model,
 		"CHIMERA_EFFORT=" + v.Effort, "CHIMERA_REASONING=" + v.Reasoning, "CHIMERA_CONTEXT_POLICY=" + v.ContextPolicy,
-		"CHIMERA_TRACE_FILE=" + ws.OutDir() + "/" + TraceFile,
+		"CHIMERA_TRACE_FILE=" + ws.OutDir() + "/" + TraceFile, "CHIMERA_PROOF_DIR=" + v.ProofDir,
 	}, spec.Env...)
 	if strings.HasPrefix(lc.ContextPolicy, "push") {
 		v.ScentFile = ws.OutDir() + "/" + prefix + "scent.txt"

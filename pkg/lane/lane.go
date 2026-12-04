@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"sort"
@@ -37,9 +38,12 @@ type Price struct {
 
 // Spec is everything one lane needs.
 type Spec struct {
-	Intent   string
-	Repo     string // name recorded in the Capsule
-	RepoDir  string // Git work tree the Runner provisions from
+	Intent  string
+	Repo    string // name recorded in the Capsule
+	RepoDir string // Git work tree the Runner provisions from
+	// Remote, when set, replaces RepoDir: the Runner (a Cloner) fetches
+	// BaseSHA from it, so no local checkout is needed.
+	Remote   *Remote
 	BaseSHA  string
 	Lane     capsule.LaneConfig
 	Brief    string // task brief; with Lane.Prompt it forms the prompt file
@@ -56,8 +60,11 @@ type Spec struct {
 	Scent      string            // pre-flight text pushed to the harness (context_policy push)
 	Env        []string          // extra KEY=VALUE for harness and verifier
 	Ring0      func(string) bool // reports Ring-0 paths; nil means none
-	Price      *Price            // nil when the model has no configured price
-	Now        func() time.Time  // nil means time.Now
+	// ProofGate returns the secret-gate rule IDs a proof file trips; a file
+	// that trips any is not kept. nil leaves screening to the push gate.
+	ProofGate func(path string, data []byte) []string
+	Price     *Price           // nil when the model has no configured price
+	Now       func() time.Time // nil means time.Now
 	// QueuedAt is when the work was requested; the wait until the lane begins
 	// is its queued phase. Zero means it did not wait.
 	QueuedAt time.Time
@@ -231,6 +238,8 @@ type Result struct {
 	// sandbox that could not be torn down.
 	Warning  string
 	HeadTree string // set only when external verification is pending
+	// Proof lists the members kept from $CHIMERA_OUT/proof, as sealed.
+	Proof []capsule.Member
 }
 
 // Passed reports whether every criterion passed (and there is at least one).
@@ -398,6 +407,7 @@ type vars struct {
 	PromptFile, ScentFile, OutDir, Workspace       string
 	LaneFile, Reasoning, SystemPrompt              string
 	SystemPromptFile, MCPConfigFile, SkillsDir     string
+	ProofDir                                       string
 	Tools                                          []string
 	Model, Effort, Skill, Prompt, ContextPolicy    string
 	Intent, Checkpoint, Brief, Harness, RunnerName string
@@ -453,7 +463,16 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	if spec.Verifier.Timeout <= 0 {
 		spec.Verifier.Timeout = DefaultVerifierTimeout
 	}
-	ws, err := runner.Provision(ctx, spec.RepoDir, spec.BaseSHA)
+	var ws Workspace
+	if spec.Remote != nil {
+		cloner, ok := runner.(Cloner)
+		if !ok {
+			return nil, fmt.Errorf("runner %s cannot provision without a local checkout", runner.Name())
+		}
+		ws, err = cloner.ProvisionRemote(ctx, *spec.Remote, spec.BaseSHA)
+	} else {
+		ws, err = runner.Provision(ctx, spec.RepoDir, spec.BaseSHA)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("runner %s: %w", runner.Name(), err)
 	}
@@ -700,6 +719,27 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 	if !external {
 		artifact("proof/verifier.log", vres.Output)
 	}
+	// Proof the harness and verifier left in $CHIMERA_OUT/proof: screened,
+	// then sealed as members like everything else, so the push gate, the
+	// conditional PUT and the readback hash cover it too.
+	var proof []ProofFile
+	if perr := ws.Proof(ctx, func(r io.Reader) error {
+		kept, refused, err := collectProof(r, spec.ProofGate)
+		proof = kept
+		for _, why := range refused {
+			rec.add(Event{Event: "note", Step: "lane", Body: "proof not kept: " + why})
+		}
+		return err
+	}); perr != nil {
+		proof = nil
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		rec.add(Event{Event: "note", Step: "lane", Body: "proof not kept: " + perr.Error()})
+	}
+	for _, p := range proof {
+		artifact(ProofDir+"/"+p.Path, p.Data)
+	}
 
 	// Seal everything the timing does not depend on before the clock stops:
 	// the transcript is serialized and compressed, every member written and
@@ -751,6 +791,14 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 			return nil, err
 		}
 	}
+	members := make([]capsule.Member, 0, len(proof))
+	for _, p := range proof {
+		if err = sealer.Write(ProofDir+"/"+p.Path, p.Data); err != nil {
+			return nil, err
+		}
+		sum := sha256.Sum256(p.Data)
+		members = append(members, capsule.Member{Path: ProofDir + "/" + p.Path, SHA256: hex.EncodeToString(sum[:]), Size: int64(len(p.Data))})
+	}
 
 	// Timing: four boundaries of one clock, so the phases sum to the total.
 	ended := now()
@@ -788,7 +836,7 @@ func Execute(ctx context.Context, runner Runner, spec Spec) (res *Result, err er
 		return nil, err
 	}
 	return &Result{Dir: dir, Address: addr, Checkpoint: checkpoint, BaseSHA: spec.BaseSHA, Tree: tree, Verdicts: verdicts,
-		Metrics: metrics, Diff: diff, Transcript: rec.events, Tags: spec.Tags, HeadTree: headTree}, nil
+		Metrics: metrics, Diff: diff, Transcript: rec.events, Tags: spec.Tags, HeadTree: headTree, Proof: members}, nil
 }
 
 func lastLine(out []byte) string {

@@ -115,6 +115,26 @@ context_policy ∈ { none, push, push+pull }
   The checkout is seeded only after the archive upload succeeds. Scratch files can be read back using their
   relative paths, including nested paths. Harness and verifier are command templates from config;
   Chimera does not embed any agent.
+- **Worktree-free lanes.** `chimera lane` and `chimera run` need no local checkout. They provision from the
+  forge when `--remote` is passed, when `--repo` is a clone URL, when run outside a Git work tree, or when
+  `--repo owner/name` differs from the checkout's `origin`. `--base` (default `HEAD`) is resolved with
+  `git ls-remote`; a full SHA is used as given. Inside a matching checkout without those, the lane provisions
+  from the checkout exactly as before. The clone URL is `https://github.com/<repo>.git`, or the host of
+  `forge.api`. The forge token is sent only to that URL and only to Git on the Chimera host, as an HTTP
+  header in the environment, never in argv, config, or a sandbox. `local` clones privately at `base_sha`;
+  `boat` fetches `base_sha` inside the sandbox, using its named environment's credentials, and seeds the
+  checkout as an uploaded archive would. A base that is not on the remote yields no Capsule. `--intent folio`
+  and `--apply` need a checkout and exit 2. `run --json` reports `source: local | remote`.
+- **Proof capture.** Files a harness or verifier writes under `$CHIMERA_OUT/proof/` (also
+  `$CHIMERA_PROOF_DIR`, `{{.ProofDir}}`) become Capsule members `proof/<path>`. Chimera streams them
+  uncapped over SSH stdout. The sandbox never receives store credentials. Each file is screened before it is
+  sealed: a regular file, a visible path of at most 200 bytes, not a lane-reserved name, and no name that
+  suggests key material. Its extension must be on an allowlist (`md txt log json jsonl csv png jpg jpeg gif
+  webp mp4 m4v mov webm pdf`), and its content must match: UTF-8 without NUL for text, the format signature
+  for media. It must also pass the runtime secret gate and stay within bounds (64 files, 64 MiB each, 192 MiB
+  in total). Every refused file becomes a transcript note with the reason, never its content. Kept files then
+  pass the push gate, conditional PUT, and readback hash like every other member. `run --json` lists them as
+  `proof` (`path`, `sha256`, `size`, `uri`) and `proof_uris`.
 - `effort`, `skill`, and top-level `runner` remain compatible aliases. The expanded spec is screened as
   decoded data before provisioning, including nested verifiers and fallback overrides. Credential and MCP
   environment references are names only, never embedded values.
@@ -471,6 +491,10 @@ real Git repository and the loopback object store fake.
 - Tests: a fixture task whose verifier passes only for one harness yields pass rates `1.00` and `0.00` for the
   two cells; all `K` lanes start from the same `base_sha` and tree; a harness that times out produces a Capsule
   with a failing verdict, not a missing one; `run` equals `bench -K 1` on the same inputs.
+  A worktree-free lane starts from the exact remote `base_sha`, with the same tree and diff as a local lane,
+  on `local` and `boat`. It leaves no worktree and sends no forge token to the sandbox. Proof files survive
+  past the output cap. Hidden files, symlinks, off-allowlist types, mismatched content, secrets, and files
+  past the bounds are refused and noted.
 
 ---
 

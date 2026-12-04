@@ -27,7 +27,8 @@ type Fixture struct {
 	Name     string
 	Repo     string // name recorded in Capsules
 	RepoDir  string
-	BaseSHA  string // full commit SHA
+	Remote   *Remote // set for a worktree-free lane; RepoDir is then empty
+	BaseSHA  string  // full commit SHA
 	Brief    string
 	Verifier Command
 	Intent   string // task:<sha256> of the canonical task manifest, unless given
@@ -244,6 +245,9 @@ type LaneReport struct {
 	Diff       []byte            `json:"-"`
 
 	HeadTree string `json:"head_tree,omitempty"`
+	// Proof lists the members kept from $CHIMERA_OUT/proof; set only once
+	// the Capsule is stored.
+	Proof []capsule.Member `json:"proof,omitempty"`
 
 	EffectiveLane capsule.LaneConfig `json:"-"`
 }
@@ -344,10 +348,20 @@ func Run(ctx context.Context, plan Plan, deps Deps) (*Report, error) {
 				tags = append(tags, "fixture:"+cell.Fixture.Name)
 			}
 			spec := Spec{
-				Intent: cell.Fixture.Intent, Repo: cell.Fixture.Repo, RepoDir: cell.Fixture.RepoDir, BaseSHA: cell.Fixture.BaseSHA,
+				Intent: cell.Fixture.Intent, Repo: cell.Fixture.Repo, RepoDir: cell.Fixture.RepoDir, Remote: cell.Fixture.Remote, BaseSHA: cell.Fixture.BaseSHA,
 				Lane: cell.Lane, Brief: cell.Fixture.Brief, Harness: cell.Harness, Verifier: cell.Fixture.Verifier,
 				Tags: tags, Env: deps.Env, Ring0: deps.Ring0, Price: cell.Price, Now: deps.Now, VerifyOnly: cell.VerifyOnly,
 				QueuedAt: queued, Budget: deps.Budget, AgentVerifier: cell.AgentVerifier, Retry: len(cell.Alternates) > 0, requireCleanup: cell.UsesExternalVerifier(),
+			}
+			if deps.Gate != nil {
+				spec.ProofGate = func(path string, data []byte) []string {
+					var rules []string
+					for _, f := range deps.Gate.Scan(path, data) {
+						rules = append(rules, f.Rule)
+					}
+					slices.Sort(rules)
+					return slices.Compact(rules)
+				}
 			}
 			if deps.Scent != nil && cell.wantsScent() {
 				spec.Scent = deps.Scent(ctx, cell)
@@ -390,6 +404,7 @@ func Run(ctx context.Context, plan Plan, deps Deps) (*Report, error) {
 				lr.Capsule = string(res.Address)
 				lr.HeadTree = res.HeadTree
 				lr.Verdicts, lr.Transcript, lr.Diff = res.Verdicts, res.Transcript, res.Diff
+				lr.Proof = res.Proof
 			}
 			os.RemoveAll(res.Dir)
 			cr.Lanes = append(cr.Lanes, lr)
